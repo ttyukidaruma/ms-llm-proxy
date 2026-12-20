@@ -433,7 +433,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 
 	// 4. Authorize model access (resolving aliases safely while preserving default-deny ASVS V8.2).
 	canonicalModel, modelExists := cfg.CanonicalModelName(requestedModel)
-	if !principal.AllowsModel(requestedModel) && !(modelExists && principal.AllowsModel(canonicalModel)) {
+	if !principal.AllowsModel(requestedModel) && (!modelExists || !principal.AllowsModel(canonicalModel)) {
 		h.logReject(start, reqID, principal.UserID, principal.KeyID, r, requestedModel, "", "", http.StatusForbidden, "forbidden", "model not allowed")
 		h.metrics.ObserveRequest(r.URL.Path, requestedModel, "forbidden", http.StatusForbidden, time.Since(realStart))
 		writeOpenAIError(w, http.StatusForbidden, "permission_error", "Model is not permitted for this user.")

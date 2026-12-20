@@ -26,6 +26,7 @@ func LoadSecret(envName string) (string, error) {
 				continue
 			}
 			fullPath := filepath.Join(credDir, name)
+			//nolint:gosec // G703: CREDENTIALS_DIRECTORY is a trusted systemd path and name is validated as a base filename
 			data, err := os.ReadFile(fullPath)
 			if err == nil {
 				if val := strings.TrimSpace(string(data)); val != "" {

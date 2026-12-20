@@ -248,7 +248,16 @@ func TestAuthorizedVsUnauthorizedModelFallbackASVSV8(t *testing.T) {
 	if gotModel, _ := fallbackSeenModel.Load().(string); gotModel != "gpt-4o" {
 		t.Fatalf("expected fallback upstream request body model=gpt-4o, got %q", gotModel)
 	}
-	snapA := tracker.GetSnapshot("alice", time.Now().UTC(), time.UTC, 0, 0)
+	// Wait briefly for the server handler to finish post-response budget recording.
+	var snapA budget.Snapshot
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		snapA = tracker.GetSnapshot("alice", time.Now().UTC(), time.UTC, 0, 0)
+		if snapA.MonthlySpentUSD > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if snapA.MonthlySpentUSD < 1.99 || snapA.MonthlySpentUSD > 2.01 {
 		t.Fatalf("expected Alice billed at gpt-4o price ($2.00), got $%.4f", snapA.MonthlySpentUSD)
 	}

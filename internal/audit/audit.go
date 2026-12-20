@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,14 +32,14 @@ const crockfordBase32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 // NewRequestID generates a time-sortable, ULID-compatible, path-safe request identifier.
 func NewRequestID(now time.Time) string {
-	ms := uint64(now.UTC().UnixMilli())
+	msInt := now.UTC().UnixMilli()
+	if msInt < 0 {
+		msInt = 0
+	}
+	var ts [8]byte
+	binary.BigEndian.PutUint64(ts[:], uint64(msInt))
 	var raw [16]byte
-	raw[0] = byte(ms >> 40)
-	raw[1] = byte(ms >> 32)
-	raw[2] = byte(ms >> 24)
-	raw[3] = byte(ms >> 16)
-	raw[4] = byte(ms >> 8)
-	raw[5] = byte(ms)
+	copy(raw[:6], ts[2:])
 	_, _ = rand.Read(raw[6:])
 
 	var out [26]byte
@@ -188,6 +189,7 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 		if err := os.MkdirAll(cfg.PayloadSpoolDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create payload spool dir %q: %w", cfg.PayloadSpoolDir, err)
 		}
+		//nolint:gosec // G302: PayloadSpoolDir is a directory requiring 0700 (owner rwx)
 		if err := os.Chmod(cfg.PayloadSpoolDir, 0o700); err != nil {
 			return nil, fmt.Errorf("chmod payload spool dir %q: %w", cfg.PayloadSpoolDir, err)
 		}
