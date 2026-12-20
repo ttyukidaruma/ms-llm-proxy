@@ -67,8 +67,23 @@ func TestParseAndValidateValid(t *testing.T) {
 	if cfg.Audit.FailureMode != FailureModeGracefulFailClosed {
 		t.Fatalf("expected default failure_mode=%q, got %q", FailureModeGracefulFailClosed, cfg.Audit.FailureMode)
 	}
-	if cfg.Server.MaxRequestBytes != 10*1024*1024 {
+	if cfg.Server.MaxRequestBytes != 32*1024*1024 {
 		t.Fatalf("unexpected default max_request_bytes: %d", cfg.Server.MaxRequestBytes)
+	}
+	if cfg.Server.MaxResponseCaptureBytes != 64*1024*1024 {
+		t.Fatalf("unexpected default max_response_capture_bytes: %d", cfg.Server.MaxResponseCaptureBytes)
+	}
+	if cfg.Server.UpstreamResponseHeaderTimeoutSec != 300 || cfg.Server.StreamIdleTimeoutSec != 300 {
+		t.Fatalf("unexpected default upstream/stream timeouts: header=%d stream=%d", cfg.Server.UpstreamResponseHeaderTimeoutSec, cfg.Server.StreamIdleTimeoutSec)
+	}
+	if cfg.Server.AuthFailureRPM != 60 {
+		t.Fatalf("unexpected default auth_failure_rpm: %d", cfg.Server.AuthFailureRPM)
+	}
+	if cfg.OIDC.SessionIdleTimeoutMin != 60 || cfg.OIDC.SessionMaxLifetimeMin != 1440 {
+		t.Fatalf("unexpected default OIDC session timeouts: idle=%d max=%d", cfg.OIDC.SessionIdleTimeoutMin, cfg.OIDC.SessionMaxLifetimeMin)
+	}
+	if cfg.OIDC.PATMaxTTLDays != 365 || cfg.OIDC.DefaultRPMLimit != 180 || cfg.OIDC.DefaultMaxConcurrentRequests != 16 {
+		t.Fatalf("unexpected default OIDC limits: pat_ttl=%d rpm=%d conc=%d", cfg.OIDC.PATMaxTTLDays, cfg.OIDC.DefaultRPMLimit, cfg.OIDC.DefaultMaxConcurrentRequests)
 	}
 
 	r1, ok := cfg.ResolveModel("gpt-5")
@@ -145,6 +160,21 @@ func TestParseValidationErrors(t *testing.T) {
 				}
 			}`,
 			wantSub: "must use https scheme",
+		},
+		{
+			name: "session idle timeout exceeds max lifetime",
+			json: `{
+				"foundry": {
+					"default_endpoint": "https://example.openai.azure.com",
+					"auth": {"mode": "api_key", "api_key_env": "KEY"},
+					"model_mappings": {"m1": {"deployment": "d1"}}
+				},
+				"oidc": {
+					"session_idle_timeout_min": 120,
+					"session_max_lifetime_min": 60
+				}
+			}`,
+			wantSub: "session_idle_timeout_min",
 		},
 		{
 			name: "duplicate key_id",

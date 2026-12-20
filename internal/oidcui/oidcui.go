@@ -37,8 +37,8 @@ const (
 	loginCookieBaseName   = "fp_oidc_state"
 	sessionCookieBaseName = "fp_session"
 	loginStateTTL         = 10 * time.Minute
-	defaultIdleTimeout    = 30 * time.Minute
-	defaultAbsoluteTTL    = 8 * time.Hour
+	defaultIdleTimeout    = 60 * time.Minute
+	defaultAbsoluteTTL    = 24 * time.Hour
 	maxTrackedSessions    = 10000
 	maxPendingStates      = 10000
 )
@@ -577,7 +577,7 @@ func (h *Handler) verifyOriginAndCSRF(r *http.Request, sess *serverSession) bool
 }
 
 func (h *Handler) allowAuthEndpoint(r *http.Request) bool {
-	rpm := 30
+	rpm := 60
 	if cfg := h.cfgHolder.Get(); cfg != nil && cfg.Server.AuthFailureRPM > 0 {
 		rpm = cfg.Server.AuthFailureRPM
 	}

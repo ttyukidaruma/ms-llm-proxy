@@ -34,7 +34,7 @@
 | **V4** | API and Web Service | 適用 | **充足（改修済み）** | L3ギャップあり | `POST /v1/*` で `Content-Type: application/json` を強制（`415` 返却）、レスポンス `charset=utf-8` 明示済み。L3 は厳格 OpenAPI スキーマ検証 |
 | **V5** | File Handling | 限定的 | **充足** | **充足** | ユーザファイルアップロードなし。ファイルパスに外部入力を一切使用しない（ULID 生成） |
 | **V6** | Authentication | 適用 | **充足（改修済み・運用併用）** | L3ギャップあり | 認証失敗・ログイン試行に対する IP ベースレート制限（`IPRateLimiter`）実装済み。MFA は Entra ID 運用依存。L3 は IdP `amr`/`acr` 検証・ハードウェア MFA 強制 |
-| **V7** | Session Management | 適用（OIDC UI） | **充足（改修済み）** | L3ギャップあり | サーバ側セッションストア（256-bit `session_id`）、アイドルタイムアウト（30 分）、絶対有効期限（8 時間）、ログアウト時サーバ側即時失効を実装済み。L3 は分散ストア・Back-Channel Logout・再認証 |
+| **V7** | Session Management | 適用（OIDC UI） | **充足（改修済み）** | L3ギャップあり | サーバ側セッションストア（256-bit `session_id`）、NIST SP 800-63B-4 AAL2 整合のタイムアウト文書化（V7.1.1）、アイドルタイムアウト（60 分）、絶対有効期限（24 時間）、ログアウト時サーバ側即時失効を実装済み。L3 は分散ストア・Back-Channel Logout・再認証 |
 | **V8** | Authorization | 適用 | **充足** | L3ギャップあり | モデル allowlist（デフォルト拒否）・PAT 所有者照合。L3 は Entra ID グループ／無効化同期による自動失効 |
 | **V9** | Self-Contained Tokens | 適用（OIDC ID Token） | **充足** | L3ギャップあり | `go-oidc/v3` による署名・JWKS・`iss`/`aud`/`exp` 検証。L3 は `auth_time`/`acr`/`amr`/`tid` 厳格検証 |
 | **V10** | OAuth and OIDC | 適用 | **充足（改修済み）** | L3ギャップあり | **`V10.5.2`: 不変 `sub` クレームによるユーザ識別**、`state` のサーバ側ワンタイム消費、IdP `?error=` 安全処理を実装済み。L3 は PAR/JAR/DPoP/Back-Channel Logout |
@@ -90,7 +90,7 @@
 ### V6: Authentication
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
 |---|---|---|---|---|
-| V6.3.1（ブルートフォース・自動攻撃対策） | L1/L2 | 認証失敗・ログイン試行に対するレート制限 | **充足（改修済み）** | `ratelimit.IPRateLimiter`（メモリ上限付き）を実装し、API 認証失敗時（`401` 累積で `429`）および OIDC `/auth/login`・`/auth/callback` に適用（`server.auth_failure_rpm`, デフォルト 30） |
+| V6.3.1（ブルートフォース・自動攻撃対策） | L1/L2 | 認証失敗・ログイン試行に対するレート制限 | **充足（改修済み）** | `ratelimit.IPRateLimiter`（メモリ上限付き）を実装し、API 認証失敗時（`401` 累積で `429`）および OIDC `/auth/login`・`/auth/callback` に適用（`server.auth_failure_rpm`, デフォルト 60） |
 | V6.3.2（デフォルトアカウント排除） | L1 | デフォルト認証情報・ビルトインアカウントを持たない | **充足** | デフォルトユーザなし |
 | V6.4（資格情報ライフサイクル） | L2 | 十分なエントロピー（256-bit CSPRNG）、ハッシュ保存、定数時間照合、有効期限、即時失効 | **充足** | `auth.go` / `patstore.go` で実装済み |
 | V6.5 / V6.8（MFA・IdP 連携認証） | L2 | IdP（Entra ID）による MFA 強制 | **運用依存** | Entra ID 側の条件付きアクセスで MFA を強制する運用前提 |
@@ -99,9 +99,10 @@
 ### V7: Session Management
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
 |---|---|---|---|---|
+| V7.1.1（セッションタイムアウトの文書化と NIST 整合） | L2 | アイドルタイムアウトおよび絶対有効期限をリスク評価に基づき決定・文書化し、NIST SP 800-63B ガイドラインと整合させる | **充足（改修済み）** | 社内向け OIDC PAT 管理 UI（Entra ID MFA 前提）として、**NIST SP 800-63B-4 AAL2** 推奨上限に整合するデフォルト値（アイドル 60 分 / 絶対 24 時間 = 1440 分）を採用・文書化。`config.go` で `session_idle_timeout_min <= session_max_lifetime_min` の整合性も検証（厳格運用時は設定ファイルで 30 分 / 12 時間等へ短縮可能） |
 | V7.2（セッション ID 生成・管理） | L1/L2 | 128-bit 以上の CSPRNG セッション ID 生成とサーバ側検証 | **充足（改修済み）** | `oidcui.go` で 256-bit CSPRNG `session_id` を生成し、サーバ側 `sessions` マップ＋AES-256-GCM 保護 Cookie で二重検証 |
-| V7.3.1（アイドルタイムアウト） | L2 | 一定時間無操作時のサーバ側セッション失効 | **充足（改修済み）** | `oidc.session_idle_timeout_min`（デフォルト 30 分）によるサーバ側アイドルタイムアウトを実装（`TestOIDC_ASVSL2_SessionLifecycleCSPAndReplayDefense`） |
-| V7.3.2（絶対有効期限） | L2 | 操作継続時でも最大寿命で強制再認証 | **充足（改修済み）** | `oidc.session_max_lifetime_min`（デフォルト 480 分 = 8 時間）をサーバ側で強制 |
+| V7.3.1（アイドルタイムアウト） | L2 | 一定時間無操作時のサーバ側セッション失効 | **充足（改修済み）** | `oidc.session_idle_timeout_min`（デフォルト 60 分、NIST SP 800-63B-4 AAL2 上限整合）によるサーバ側アイドルタイムアウトを実装（`TestOIDC_ASVSL2_SessionLifecycleCSPAndReplayDefense`） |
+| V7.3.2（絶対有効期限） | L2 | 操作継続時でも最大寿命で強制再認証 | **充足（改修済み）** | `oidc.session_max_lifetime_min`（デフォルト 1440 分 = 24 時間、NIST SP 800-63B-4 AAL2 上限整合）をサーバ側で強制 |
 | V7.4.1（ログアウト時のサーバ側完全失効） | L1/L2 | ログアウト・期限切れ後のトークン再利用をサーバ側で拒否 | **充足（改修済み）** | `handleLogout` でサーバ側 `sessions` マップから即時削除。旧 Cookie のリプレイ拒否をテスト検証済み |
 | V7.5 / V7.6（セッション悪用防御・高リスク操作の再認証・連係ログアウト） | L3 | 複数ノード間セッション共有、OIDC Back-Channel Logout、PAT 発行時のステップアップ再認証（`max_age`） | **L3ギャップ（将来課題）** | 単一インスタンス向けインメモリストアのため、HA 共有や Back-Channel Logout・再認証強制は未実装 |
 
