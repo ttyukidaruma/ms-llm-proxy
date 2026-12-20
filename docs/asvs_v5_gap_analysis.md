@@ -33,10 +33,10 @@
 | **V3** | Web Frontend Security | 適用（OIDC UI） | **充足（改修済み）** | **充足（改修済み）** | HSTS、`nosniff`、`Referrer-Policy`、`X-Frame-Options`、CSP リクエスト毎 nonce 化（`'unsafe-inline'` 排除）、`__Host-` Cookie、`Origin`/`Sec-Fetch-Site` 検証を実装済み |
 | **V4** | API and Web Service | 適用 | **充足（改修済み）** | L3ギャップあり | `POST /v1/*` で `Content-Type: application/json` を強制（`415` 返却）、レスポンス `charset=utf-8` 明示済み。L3 は厳格 OpenAPI スキーマ検証 |
 | **V5** | File Handling | 限定的 | **充足** | **充足** | ユーザファイルアップロードなし。ファイルパスに外部入力を一切使用しない（ULID 生成） |
-| **V6** | Authentication | 適用 | **充足（改修済み・運用併用）** | L3ギャップあり | 認証失敗・ログイン試行に対する IP ベースレート制限（`IPRateLimiter`）実装済み。MFA は Entra ID 運用依存。L3 は IdP `amr`/`acr` 検証・ハードウェア MFA 強制 |
+| **V6** | Authentication | 適用 | **充足（改修済み・運用併用）** | **一部 L3 充足** | 認証失敗・ログイン試行に対する IP ベースレート制限（`IPRateLimiter`）実装済み。任意の ID Token `amr`/`acr` 検証（`oidc.required_amr` / `oidc.required_acr`）に対応済み |
 | **V7** | Session Management | 適用（OIDC UI） | **充足（改修済み）** | L3ギャップあり | サーバ側セッションストア（256-bit `session_id`）、NIST SP 800-63B-4 AAL2 整合のタイムアウト文書化（V7.1.1）、アイドルタイムアウト（60 分）、絶対有効期限（24 時間）、ログアウト時サーバ側即時失効を実装済み。L3 は分散ストア・Back-Channel Logout・再認証 |
 | **V8** | Authorization | 適用 | **充足（強化済み）** | L3ギャップあり | モデル allowlist（デフォルト拒否）・PAT 所有者照合に加え、フォールバックモデル（`fallback_models`）のユーザ認可強制、PAT 発行時の最小権限モデルスコープ絞り込み、`/v1/me/usage` の本人限定参照、`/metrics` の認証／ループバック強制を実装済み。L3 は Entra ID グループ／無効化同期による自動失効 |
-| **V9** | Self-Contained Tokens | 適用（OIDC ID Token） | **充足** | L3ギャップあり | `go-oidc/v3` による署名・JWKS・`iss`/`aud`/`exp` 検証。L3 は `auth_time`/`acr`/`amr`/`tid` 厳格検証 |
+| **V9** | Self-Contained Tokens | 適用（OIDC ID Token） | **充足** | **一部 L3 充足** | `go-oidc/v3` による署名・JWKS・`iss`/`aud`/`exp` 検証に加え、任意の `tid`（`allowed_tenant_ids`）・`amr`・`acr` クレーム検証に対応済み（`auth_time` 鮮度強制は将来課題） |
 | **V10** | OAuth and OIDC | 適用 | **充足（改修済み）** | L3ギャップあり | **`V10.5.2`: 不変 `sub` クレームによるユーザ識別**、`state` のサーバ側ワンタイム消費、IdP `?error=` 安全処理を実装済み。L3 は PAR/JAR/DPoP/Back-Channel Logout |
 | **V11** | Cryptography | 適用 | **充足（改修済み）** | L3ギャップあり | Go 標準ライブラリ `crypto/hkdf` による用途別鍵導出（ログイン state / セッション鍵分離）実装済み。L3 は FIPS 140-3・HSM/KMS 統合・無停止鍵ローテーション |
 | **V12** | Secure Communication | 適用 | **充足（改修済み）** | L3ギャップあり | 非ループバック上流/OIDC URL での `https://` 強制を実装済み。L3 は全ホップ mTLS 強制・OCSP/CRL・短命証明書自動更新 |
@@ -94,7 +94,7 @@
 | V6.3.2（デフォルトアカウント排除） | L1 | デフォルト認証情報・ビルトインアカウントを持たない | **充足** | デフォルトユーザなし |
 | V6.4（資格情報ライフサイクル） | L2 | 十分なエントロピー（256-bit CSPRNG）、ハッシュ保存、定数時間照合、有効期限、即時失効 | **充足** | `auth.go` / `patstore.go` で実装済み |
 | V6.5 / V6.8（MFA・IdP 連携認証） | L2 | IdP（Entra ID）による MFA 強制 | **運用依存** | Entra ID 側の条件付きアクセスで MFA を強制する運用前提 |
-| V6.5 / V6.7（フィッシング耐性 MFA・ハードウェア認証） | L3 | FIDO2/パスキー等のフィッシング耐性 MFA を ID Token クレーム（`amr`/`acr`）でアプリ側でも強制検証 | **L3ギャップ（将来課題）** | 現状 `oidcui.go` は `amr`/`acr` クレームを検証していない |
+| V6.5 / V6.7（フィッシング耐性 MFA・ハードウェア認証） | L3 | FIDO2/パスキー等のフィッシング耐性 MFA を ID Token クレーム（`amr`/`acr`）でアプリ側でも強制検証 | **充足（任意設定）** | `oidc.required_amr`（例: `["mfa", "fido"]`）および `oidc.required_acr` による ID Token クレーム強制検証を `oidcui.go` に実装済み |
 
 ### V7: Session Management
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
@@ -116,7 +116,7 @@
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
 |---|---|---|---|---|
 | V9.1 / V9.2（署名・アルゴリズム・クレーム検証） | L1/L2 | 実績あるライブラリによる JWKS 署名検証、`iss`/`aud`/`exp` 検証、`none` 拒否 | **充足** | `github.com/coreos/go-oidc/v3` に全面委譲 |
-| V9.2（厳格トークン鮮度・クレーム制約） | L3 | `auth_time` 鮮度・`acr`/`amr`・`tid` テナント限定クレーム検証 | **L3ギャップ（将来課題）** | 単一テナント `issuer_url` で限定されるが、明示的 `tid`/`acr`/`amr` 検証は未実装 |
+| V9.2（厳格トークン鮮度・クレーム制約） | L3 | `auth_time` 鮮度・`acr`/`amr`・`tid` テナント限定クレーム検証 | **一部充足** | `oidc.allowed_tenant_ids`（`tid`）・`oidc.required_amr`・`oidc.required_acr` の検証を実装済み（`auth_time` 鮮度検証は将来課題） |
 
 ### V10: OAuth and OIDC
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
