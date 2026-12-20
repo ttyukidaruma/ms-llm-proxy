@@ -1,0 +1,650 @@
+package audit
+
+import (
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"ms-llm-proxy/internal/config"
+)
+
+var (
+	ErrAuditUnavailable = errors.New("audit spool unavailable")
+)
+
+const crockfordBase32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+// NewRequestID generates a time-sortable, ULID-compatible, path-safe request identifier.
+func NewRequestID(now time.Time) string {
+	ms := uint64(now.UTC().UnixMilli())
+	var raw [16]byte
+	raw[0] = byte(ms >> 40)
+	raw[1] = byte(ms >> 32)
+	raw[2] = byte(ms >> 24)
+	raw[3] = byte(ms >> 16)
+	raw[4] = byte(ms >> 8)
+	raw[5] = byte(ms)
+	_, _ = rand.Read(raw[6:])
+
+	var out [26]byte
+	// Encode 48-bit timestamp (10 chars)
+	out[0] = crockfordBase32[(raw[0]&224)>>5]
+	out[1] = crockfordBase32[raw[0]&31]
+	out[2] = crockfordBase32[(raw[1]&248)>>3]
+	out[3] = crockfordBase32[((raw[1]&7)<<2)|((raw[2]&192)>>6)]
+	out[4] = crockfordBase32[(raw[2]&62)>>1]
+	out[5] = crockfordBase32[((raw[2]&1)<<4)|((raw[3]&240)>>4)]
+	out[6] = crockfordBase32[((raw[3]&15)<<1)|((raw[4]&128)>>7)]
+	out[7] = crockfordBase32[(raw[4]&124)>>2]
+	out[8] = crockfordBase32[((raw[4]&3)<<3)|((raw[5]&224)>>5)]
+	out[9] = crockfordBase32[raw[5]&31]
+
+	// Encode 80-bit randomness (16 chars)
+	out[10] = crockfordBase32[(raw[6]&248)>>3]
+	out[11] = crockfordBase32[((raw[6]&7)<<2)|((raw[7]&192)>>6)]
+	out[12] = crockfordBase32[(raw[7]&62)>>1]
+	out[13] = crockfordBase32[((raw[7]&1)<<4)|((raw[8]&240)>>4)]
+	out[14] = crockfordBase32[((raw[8]&15)<<1)|((raw[9]&128)>>7)]
+	out[15] = crockfordBase32[(raw[9]&124)>>2]
+	out[16] = crockfordBase32[((raw[9]&3)<<3)|((raw[10]&224)>>5)]
+	out[17] = crockfordBase32[raw[10]&31]
+	out[18] = crockfordBase32[(raw[11]&248)>>3]
+	out[19] = crockfordBase32[((raw[11]&7)<<2)|((raw[12]&192)>>6)]
+	out[20] = crockfordBase32[(raw[12]&62)>>1]
+	out[21] = crockfordBase32[((raw[12]&1)<<4)|((raw[13]&240)>>4)]
+	out[22] = crockfordBase32[((raw[13]&15)<<1)|((raw[14]&128)>>7)]
+	out[23] = crockfordBase32[(raw[14]&124)>>2]
+	out[24] = crockfordBase32[((raw[14]&3)<<3)|((raw[15]&224)>>5)]
+	out[25] = crockfordBase32[raw[15]&31]
+
+	return "req_" + string(out[:])
+}
+
+var sensitiveHeaders = map[string]struct{}{
+	"authorization":             {},
+	"proxy-authorization":       {},
+	"cookie":                    {},
+	"set-cookie":                {},
+	"api-key":                   {},
+	"x-api-key":                 {},
+	"ocp-apim-subscription-key": {},
+	"x-auth-token":              {},
+}
+
+// SanitizeHeaders removes authentication and secret-bearing headers before persisting Layer 2 payloads.
+func SanitizeHeaders(h http.Header) map[string][]string {
+	if h == nil {
+		return nil
+	}
+	out := make(map[string][]string, len(h))
+	for k, vals := range h {
+		if _, secret := sensitiveHeaders[strings.ToLower(k)]; secret {
+			continue
+		}
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		out[k] = cp
+	}
+	return out
+}
+
+// DataPlaneEntry holds Layer 1 audit metadata for an LLM request.
+type DataPlaneEntry struct {
+	Timestamp         time.Time
+	RequestID         string
+	UserID            string
+	KeyID             string
+	RemoteAddr        string
+	EndpointPath      string
+	ModelRequested    string
+	ModelDeployment   string
+	APIStyle          string
+	StatusCode        int
+	Outcome           string
+	LatencyMS         int64
+	PromptTokens      int64
+	CompletionTokens  int64
+	RequestBytes      int64
+	ResponseBytes     int64
+	Aborted           bool
+	ResponseTruncated bool
+	AuditStatus       string
+	PayloadFile       string
+	PayloadSHA256     string
+	ErrorDetail       string
+}
+
+// PayloadRecord holds Layer 2 prompt/response bodies persisted as gzip-compressed JSON.
+type PayloadRecord struct {
+	RequestID         string              `json:"request_id"`
+	Timestamp         time.Time           `json:"timestamp"`
+	UserID            string              `json:"user_id"`
+	KeyID             string              `json:"key_id"`
+	EndpointPath      string              `json:"endpoint_path"`
+	ModelRequested    string              `json:"model_requested"`
+	ModelDeployment   string              `json:"model_deployment"`
+	RequestHeaders    map[string][]string `json:"request_headers,omitempty"`
+	RequestBody       string              `json:"request_body"`
+	ResponseStatus    int                 `json:"response_status"`
+	ResponseBody      string              `json:"response_body"`
+	Aborted           bool                `json:"aborted"`
+	ResponseTruncated bool                `json:"response_truncated"`
+}
+
+type job struct {
+	entry   DataPlaneEntry
+	payload *PayloadRecord
+}
+
+// Logger coordinates Layer 1 slog JSON emission and Layer 2 atomic gzip spool persistence.
+type Logger struct {
+	cfg    config.AuditConfig
+	slog   *slog.Logger
+	queue        chan job
+	wg           sync.WaitGroup
+	queueMu      sync.RWMutex
+	closed       bool
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+
+	healthMu          sync.Mutex
+	unhealthy         bool
+	consecutiveErrors int
+	droppedCount      atomic.Int64
+
+	// Injectable for deterministic testing of disk-full conditions.
+	freeBytesFn func(dir string) (uint64, error)
+}
+
+// New creates and starts a 2-tier Audit Logger.
+func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	}
+	if cfg.EnablePayloadCapture {
+		if err := os.MkdirAll(cfg.PayloadSpoolDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create payload spool dir %q: %w", cfg.PayloadSpoolDir, err)
+		}
+		if err := os.Chmod(cfg.PayloadSpoolDir, 0o700); err != nil {
+			return nil, fmt.Errorf("chmod payload spool dir %q: %w", cfg.PayloadSpoolDir, err)
+		}
+	}
+
+	qSize := cfg.AsyncQueueSize
+	if qSize <= 0 {
+		qSize = 256
+	}
+	workers := cfg.WorkerCount
+	if workers <= 0 {
+		workers = 4
+	}
+
+	l := &Logger{
+		cfg:         cfg,
+		slog:        logger,
+		queue:       make(chan job, qSize),
+		shutdownCh:  make(chan struct{}),
+		freeBytesFn: defaultFreeBytes,
+	}
+
+	if cfg.EnablePayloadCapture && cfg.FailureMode != config.FailureModeStrictFailClosed {
+		for i := 0; i < workers; i++ {
+			l.wg.Add(1)
+			go l.worker()
+		}
+	}
+
+	return l, nil
+}
+
+// SetFreeBytesFunc overrides free-space detection (intended for tests).
+func (l *Logger) SetFreeBytesFunc(fn func(dir string) (uint64, error)) {
+	l.healthMu.Lock()
+	l.freeBytesFn = fn
+	l.healthMu.Unlock()
+}
+
+// IsHealthy reports whether the audit spool is currently healthy (used by /readyz).
+func (l *Logger) IsHealthy() bool {
+	if !l.cfg.EnablePayloadCapture {
+		return true
+	}
+	if err := l.checkDiskSpace(); err != nil {
+		l.setHealth(false, err.Error())
+		return false
+	}
+	l.healthMu.Lock()
+	unhealthy := l.unhealthy
+	l.healthMu.Unlock()
+	if unhealthy {
+		if err := l.probeWritable(); err == nil {
+			l.setHealth(true, "spool recovered")
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+// DroppedCount returns the number of dropped Layer 2 payloads since startup.
+func (l *Logger) DroppedCount() int64 {
+	return l.droppedCount.Load()
+}
+
+// CheckAdmission validates whether a new LLM request may proceed under the configured failure_mode.
+func (l *Logger) CheckAdmission(ctx context.Context) error {
+	if !l.cfg.EnablePayloadCapture {
+		return nil
+	}
+
+	// Verify disk space first.
+	if err := l.checkDiskSpace(); err != nil {
+		l.setHealth(false, err.Error())
+		if l.cfg.FailureMode == config.FailureModeFailOpen {
+			return nil
+		}
+		return fmt.Errorf("%w: %v", ErrAuditUnavailable, err)
+	}
+
+	// Check sticky unhealthy state; attempt recovery probe if disk space is okay.
+	l.healthMu.Lock()
+	unhealthy := l.unhealthy
+	l.healthMu.Unlock()
+	if unhealthy {
+		if err := l.probeWritable(); err != nil {
+			if l.cfg.FailureMode == config.FailureModeFailOpen {
+				return nil
+			}
+			return fmt.Errorf("%w: %v", ErrAuditUnavailable, err)
+		}
+		l.setHealth(true, "spool write probe succeeded")
+	}
+
+	switch l.cfg.FailureMode {
+	case config.FailureModeStrictFailClosed:
+		if err := l.probeWritable(); err != nil {
+			l.setHealth(false, err.Error())
+			return fmt.Errorf("%w: %v", ErrAuditUnavailable, err)
+		}
+		return nil
+
+	case config.FailureModeGracefulFailClosed:
+		if cap(l.queue) > 0 && len(l.queue) >= cap(l.queue) {
+			wait := time.Duration(l.cfg.QueueWaitTimeoutSec) * time.Second
+			deadline := time.NewTimer(wait)
+			defer deadline.Stop()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for len(l.queue) >= cap(l.queue) {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-deadline.C:
+					return fmt.Errorf("%w: audit queue full after %s", ErrAuditUnavailable, wait)
+				case <-ticker.C:
+				}
+			}
+		}
+		return nil
+
+	case config.FailureModeFailOpen:
+		return nil
+	default:
+		return nil
+	}
+}
+
+// LogControl emits a Control Plane audit event to Layer 1 (slog JSON).
+func (l *Logger) LogControl(level slog.Level, action, actor, targetKeyID, result, detail string) {
+	l.slog.Log(context.Background(), level, "control_event",
+		slog.String("event_type", "control_event"),
+		slog.String("action", action),
+		slog.String("actor", actor),
+		slog.String("target_key_id", targetKeyID),
+		slog.String("result", result),
+		slog.String("detail", detail),
+	)
+}
+
+// LogMetaOnly emits a Layer 1 Data Plane audit event without Layer 2 payload persistence
+// (used for 401/403/429/503 rejections or when payload capture is disabled).
+func (l *Logger) LogMetaOnly(entry DataPlaneEntry) {
+	if entry.AuditStatus == "" {
+		entry.AuditStatus = "meta_only"
+	}
+	l.emitDataPlane(slog.LevelInfo, entry)
+}
+
+// Record persists the Layer 2 payload (if enabled) and emits the correlated Layer 1 audit log.
+// In strict_fail_closed mode, persistence happens synchronously and returns any persistence error.
+func (l *Logger) Record(entry DataPlaneEntry, payload *PayloadRecord) error {
+	if !l.cfg.EnablePayloadCapture || payload == nil {
+		if entry.AuditStatus == "" {
+			if !l.cfg.EnablePayloadCapture {
+				entry.AuditStatus = "disabled"
+			} else {
+				entry.AuditStatus = "meta_only"
+			}
+		}
+		l.emitDataPlane(slog.LevelInfo, entry)
+		return nil
+	}
+
+	if l.cfg.FailureMode == config.FailureModeStrictFailClosed {
+		return l.processJob(job{entry: entry, payload: payload})
+	}
+
+	j := job{entry: entry, payload: payload}
+
+	l.queueMu.RLock()
+	if l.closed {
+		l.queueMu.RUnlock()
+		// During shutdown fallback to synchronous persistence so nothing is lost.
+		return l.processJob(j)
+	}
+
+	switch l.cfg.FailureMode {
+	case config.FailureModeGracefulFailClosed:
+		wait := time.Duration(l.cfg.QueueWaitTimeoutSec) * time.Second
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case l.queue <- j:
+			l.queueMu.RUnlock()
+			return nil
+		case <-l.shutdownCh:
+			l.queueMu.RUnlock()
+			return l.processJob(j)
+		case <-timer.C:
+			l.queueMu.RUnlock()
+			l.droppedCount.Add(1)
+			l.setHealth(false, "audit queue saturated during enqueue")
+			entry.AuditStatus = "dropped"
+			entry.ErrorDetail = "audit queue wait timeout exceeded"
+			l.emitDataPlane(slog.LevelError, entry)
+			return ErrAuditUnavailable
+		}
+
+	case config.FailureModeFailOpen:
+		select {
+		case l.queue <- j:
+			l.queueMu.RUnlock()
+			return nil
+		default:
+			l.queueMu.RUnlock()
+			l.droppedCount.Add(1)
+			entry.AuditStatus = "dropped"
+			entry.ErrorDetail = "audit queue full (fail_open)"
+			l.emitDataPlane(slog.LevelWarn, entry)
+			return nil
+		}
+
+	default:
+		select {
+		case l.queue <- j:
+			l.queueMu.RUnlock()
+			return nil
+		case <-l.shutdownCh:
+			l.queueMu.RUnlock()
+			return l.processJob(j)
+		}
+	}
+}
+
+// Shutdown drains all queued payloads to disk and waits for workers to exit.
+func (l *Logger) Shutdown(ctx context.Context) error {
+	alreadyClosed := true
+	l.shutdownOnce.Do(func() {
+		alreadyClosed = false
+		close(l.shutdownCh)
+		l.queueMu.Lock()
+		l.closed = true
+		close(l.queue)
+		l.queueMu.Unlock()
+	})
+	if alreadyClosed {
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		l.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *Logger) worker() {
+	defer l.wg.Done()
+	for j := range l.queue {
+		_ = l.processJob(j)
+	}
+}
+
+func (l *Logger) processJob(j job) error {
+	relPath, shaHex, err := l.writePayloadAtomic(j.entry.Timestamp, j.entry.RequestID, j.payload)
+	if err != nil {
+		l.recordWriteError(err)
+		j.entry.AuditStatus = "write_failed"
+		j.entry.ErrorDetail = err.Error()
+		level := slog.LevelError
+		if l.cfg.FailureMode == config.FailureModeFailOpen {
+			level = slog.LevelWarn
+		}
+		l.emitDataPlane(level, j.entry)
+		return err
+	}
+
+	l.recordWriteSuccess()
+	j.entry.AuditStatus = "persisted"
+	j.entry.PayloadFile = relPath
+	j.entry.PayloadSHA256 = shaHex
+	l.emitDataPlane(slog.LevelInfo, j.entry)
+	return nil
+}
+
+func (l *Logger) writePayloadAtomic(ts time.Time, requestID string, payload *PayloadRecord) (relPath, sha256Hex string, err error) {
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	} else {
+		ts = ts.UTC()
+	}
+	dateRel := filepath.Join(ts.Format("2006"), ts.Format("01"), ts.Format("02"))
+	dirPath := filepath.Join(l.cfg.PayloadSpoolDir, dateRel)
+	if err := os.MkdirAll(dirPath, 0o700); err != nil {
+		return "", "", fmt.Errorf("mkdir spool date dir: %w", err)
+	}
+
+	fileName := requestID + ".json.gz"
+	relPath = filepath.ToSlash(filepath.Join(dateRel, fileName))
+	finalPath := filepath.Join(dirPath, fileName)
+
+	var randSuffix [6]byte
+	_, _ = rand.Read(randSuffix[:])
+	tmpPath := filepath.Join(dirPath, fmt.Sprintf(".%s.%s.tmp", requestID, hex.EncodeToString(randSuffix[:])))
+
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", "", fmt.Errorf("create tmp payload file: %w", err)
+	}
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(f, hasher)
+	gz := gzip.NewWriter(mw)
+	enc := json.NewEncoder(gz)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		_ = gz.Close()
+		cleanup()
+		return "", "", fmt.Errorf("encode gzip payload: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		cleanup()
+		return "", "", fmt.Errorf("close gzip writer: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return "", "", fmt.Errorf("fsync payload file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", fmt.Errorf("close payload file: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", fmt.Errorf("chmod payload file: %w", err)
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", fmt.Errorf("rename payload file: %w", err)
+	}
+
+	return relPath, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func (l *Logger) emitDataPlane(level slog.Level, e DataPlaneEntry) {
+	attrs := []slog.Attr{
+		slog.String("event_type", "llm_request"),
+		slog.String("request_id", e.RequestID),
+		slog.String("user_id", e.UserID),
+		slog.String("key_id", e.KeyID),
+		slog.String("remote_addr", e.RemoteAddr),
+		slog.String("endpoint_path", e.EndpointPath),
+		slog.String("model_requested", e.ModelRequested),
+		slog.String("model_deployment", e.ModelDeployment),
+		slog.String("api_style", e.APIStyle),
+		slog.Int("status_code", e.StatusCode),
+		slog.String("outcome", e.Outcome),
+		slog.Int64("latency_ms", e.LatencyMS),
+		slog.Int64("prompt_tokens", e.PromptTokens),
+		slog.Int64("completion_tokens", e.CompletionTokens),
+		slog.Int64("request_bytes", e.RequestBytes),
+		slog.Int64("response_bytes", e.ResponseBytes),
+		slog.Bool("aborted", e.Aborted),
+		slog.Bool("response_truncated", e.ResponseTruncated),
+		slog.String("audit_status", e.AuditStatus),
+		slog.String("payload_file", e.PayloadFile),
+		slog.String("payload_sha256", e.PayloadSHA256),
+	}
+	if e.ErrorDetail != "" {
+		attrs = append(attrs, slog.String("error_detail", e.ErrorDetail))
+	}
+	l.slog.LogAttrs(context.Background(), level, "llm_request", attrs...)
+}
+
+func (l *Logger) recordWriteError(err error) {
+	l.healthMu.Lock()
+	l.consecutiveErrors++
+	threshold := l.cfg.MaxConsecutiveErrors
+	if l.cfg.FailureMode == config.FailureModeStrictFailClosed {
+		threshold = 1
+	}
+	becameUnhealthy := !l.unhealthy && l.consecutiveErrors >= threshold
+	if becameUnhealthy {
+		l.unhealthy = true
+	}
+	l.healthMu.Unlock()
+
+	if becameUnhealthy {
+		l.LogControl(slog.LevelError, "audit_health_changed", "system", "", "unhealthy", err.Error())
+	}
+}
+
+func (l *Logger) recordWriteSuccess() {
+	l.healthMu.Lock()
+	l.consecutiveErrors = 0
+	becameHealthy := l.unhealthy
+	if becameHealthy {
+		l.unhealthy = false
+	}
+	l.healthMu.Unlock()
+
+	if becameHealthy {
+		l.LogControl(slog.LevelInfo, "audit_health_changed", "system", "", "healthy", "payload write succeeded")
+	}
+}
+
+func (l *Logger) setHealth(healthy bool, detail string) {
+	l.healthMu.Lock()
+	changed := l.unhealthy == healthy
+	l.unhealthy = !healthy
+	if healthy {
+		l.consecutiveErrors = 0
+	}
+	l.healthMu.Unlock()
+
+	if changed {
+		if healthy {
+			l.LogControl(slog.LevelInfo, "audit_health_changed", "system", "", "healthy", detail)
+		} else {
+			l.LogControl(slog.LevelError, "audit_health_changed", "system", "", "unhealthy", detail)
+		}
+	}
+}
+
+func (l *Logger) checkDiskSpace() error {
+	if l.cfg.MinFreeBytes == 0 {
+		return nil
+	}
+	l.healthMu.Lock()
+	fn := l.freeBytesFn
+	l.healthMu.Unlock()
+
+	free, err := fn(l.cfg.PayloadSpoolDir)
+	if err != nil {
+		return fmt.Errorf("statfs spool dir: %w", err)
+	}
+	if free < l.cfg.MinFreeBytes {
+		return fmt.Errorf("spool free space %d bytes below min_free_bytes %d", free, l.cfg.MinFreeBytes)
+	}
+	return nil
+}
+
+func (l *Logger) probeWritable() error {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	probePath := filepath.Join(l.cfg.PayloadSpoolDir, ".probe-"+hex.EncodeToString(b[:]))
+	f, err := os.OpenFile(probePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	_ = os.Remove(probePath)
+	return nil
+}
+
+func defaultFreeBytes(dir string) (uint64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	if st.Bsize <= 0 {
+		return 0, errors.New("invalid filesystem block size")
+	}
+	return st.Bavail * uint64(st.Bsize), nil
+}

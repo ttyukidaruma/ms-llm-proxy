@@ -1,0 +1,88 @@
+{
+  "server": {
+    "listen_addr": "0.0.0.0:8443",
+    "tls": {
+      "enabled": true,
+      "cert_file": "/etc/foundry-proxy/tls/server.crt",
+      "key_file": "/etc/foundry-proxy/tls/server.key",
+      "min_version": "1.3",
+      "client_ca_file": ""
+    },
+    "max_request_bytes": 10485760,
+    "max_response_capture_bytes": 20971520,
+    "read_header_timeout_sec": 10,
+    "idle_timeout_sec": 120,
+    "upstream_response_header_timeout_sec": 60,
+    "stream_idle_timeout_sec": 120
+  },
+  "foundry": {
+    "default_endpoint": "https://example-resource.openai.azure.com",
+    "default_api_style": "openai_v1",
+    "default_api_version": "2025-01-01-preview",
+    "auth": {
+      "mode": "api_key",
+      "api_key_env": "FOUNDRY_API_KEY",
+      "managed_identity_client_id": "",
+      "managed_identity_resource": "https://cognitiveservices.azure.com/"
+    },
+    "root_ca_file": "",
+    "proxy_url": "",
+    "model_mappings": {
+      "gpt-5": {
+        "deployment": "foundry-gpt5-prod",
+        "api_style": "openai_v1"
+      },
+      "gpt-5-project": {
+        "deployment": "foundry-gpt5-project",
+        "endpoint": "https://example-resource.services.ai.azure.com/api/projects/my-project",
+        "api_style": "openai_v1",
+        "managed_identity_resource": "https://ai.azure.com/"
+      },
+      "gpt-4o": {
+        "deployment": "foundry-gpt4o-japaneast",
+        "endpoint": "https://japaneast-resource.openai.azure.com",
+        "api_style": "azure_openai_legacy",
+        "api_version": "2025-01-01-preview"
+      }
+    }
+  },
+  "audit": {
+    "enable_payload_capture": true,
+    "payload_spool_dir": "/var/spool/foundry-proxy/payloads",
+    "async_queue_size": 256,
+    "worker_count": 4,
+    "failure_mode": "graceful_fail_closed",
+    "queue_wait_timeout_sec": 5,
+    "min_free_bytes": 1073741824,
+    "max_consecutive_errors": 3
+  },
+  "oidc": {
+    "enabled": false,
+    "issuer_url": "https://login.microsoftonline.com/<tenant-id>/v2.0",
+    "client_id": "<entra-app-client-id>",
+    "client_secret_env": "ENTRA_CLIENT_SECRET",
+    "redirect_url": "https://llm-proxy.internal.example.co.jp:8443/auth/callback",
+    "session_key_env": "PROXY_SESSION_KEY",
+    "pat_store_path": "/var/lib/foundry-proxy/pats.json",
+    "pat_max_ttl_days": 90,
+    "default_rpm_limit": 60,
+    "default_max_concurrent_requests": 4,
+    "default_allowed_models": ["gpt-5", "gpt-4o"]
+  },
+  "users": [
+    {
+      "user_id": "alice",
+      "rpm_limit": 60,
+      "max_concurrent_requests": 4,
+      "allowed_models": ["gpt-5", "gpt-4o"],
+      "keys": [
+        {
+          "key_id": "k_9f2a1c4e",
+          "api_key_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "expires_at": "2027-03-31T23:59:59Z",
+          "revoked": false
+        }
+      ]
+    }
+  ]
+}

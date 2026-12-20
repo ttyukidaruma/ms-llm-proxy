@@ -1,0 +1,31 @@
+# Compiled binaries
+/foundry-proxy
+*.exe
+*.test
+*.out
+
+# Local configuration & secrets (NEVER commit)
+config.json
+*.local.json
+*.env
+.env
+.env.*
+secrets.*
+
+# TLS certificates and private keys
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+
+# Local runtime state & audit spool payloads
+pats.json
+*.json.gz
+/spool/
+/var/
+
+# Editor / OS artifacts
+.DS_Store
+*.swp
+*~

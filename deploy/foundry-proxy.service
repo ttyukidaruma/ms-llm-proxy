@@ -1,0 +1,45 @@
+[Unit]
+Description=Microsoft Foundry LLM Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=foundry-proxy
+Group=foundry-proxy
+UMask=0077
+
+# Load secrets via systemd credentials or protected EnvironmentFile
+EnvironmentFile=-/etc/foundry-proxy/secrets.env
+# LoadCredential=foundry_api_key:/etc/credstore.encrypted/foundry_api_key
+
+ExecStart=/usr/local/bin/foundry-proxy serve --config /etc/foundry-proxy/config.json
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=35s
+
+# Security Hardening (FISC Security Guidelines compliant)
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/foundry-proxy
+ReadWritePaths=/var/spool/foundry-proxy /var/lib/foundry-proxy
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
