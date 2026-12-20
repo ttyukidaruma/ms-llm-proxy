@@ -1622,7 +1622,3 @@ func TestASVSL2ProxyControlsAndSecurityMiddleware(t *testing.T) {
 		}
 	}
 }
-
-
-
-

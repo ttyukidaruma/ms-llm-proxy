@@ -356,5 +356,3 @@ func (s *syncLogWriter) Write(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	return s.w.Write(p)
 }
-
-

@@ -161,8 +161,8 @@ type job struct {
 
 // Logger coordinates Layer 1 slog JSON emission and Layer 2 atomic gzip spool persistence.
 type Logger struct {
-	cfg    config.AuditConfig
-	slog   *slog.Logger
+	cfg          config.AuditConfig
+	slog         *slog.Logger
 	queue        chan job
 	wg           sync.WaitGroup
 	queueMu      sync.RWMutex

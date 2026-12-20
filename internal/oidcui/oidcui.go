@@ -158,11 +158,11 @@ func New(ctx context.Context, cfgHolder *config.Holder, store *patstore.Store, a
 	}
 
 	return &Handler{
-		cfgHolder:         cfgHolder,
-		store:             store,
-		budgetTracker:     budgetTracker,
-		auditLogger:       auditLogger,
-		verifier:          provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
+		cfgHolder:     cfgHolder,
+		store:         store,
+		budgetTracker: budgetTracker,
+		auditLogger:   auditLogger,
+		verifier:      provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
 		oauth2Cfg: oauth2.Config{
 			ClientID:     cfg.ClientID,
 			ClientSecret: clientSecret,
