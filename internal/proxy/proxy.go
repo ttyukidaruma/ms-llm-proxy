@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -28,6 +29,7 @@ type Handler struct {
 	cfgHolder   *config.Holder
 	auth        *auth.Authenticator
 	limiter     *ratelimit.Limiter
+	authFailLim *ratelimit.IPRateLimiter
 	auditLogger *audit.Logger
 	foundryAuth foundry.AuthProvider
 	transport   *http.Transport
@@ -71,6 +73,7 @@ func NewHandler(
 		cfgHolder:   cfgHolder,
 		auth:        authenticator,
 		limiter:     limiter,
+		authFailLim: ratelimit.NewIPRateLimiter(),
 		auditLogger: auditLogger,
 		foundryAuth: foundryAuth,
 		transport:   tr,
@@ -112,21 +115,37 @@ func (h *Handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	reqID := audit.NewRequestID(now)
+	cfg := h.cfgHolder.Get()
+
+	if h.authFailLim.IsLimited(r.RemoteAddr, cfg.Server.AuthFailureRPM) {
+		h.logReject(now, reqID, "", "", r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Too many authentication failures. Please try again later.")
+		return
+	}
 
 	rawToken, err := auth.ExtractBearer(r.Header.Get("Authorization"))
 	if err != nil {
+		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
 		h.logReject(now, reqID, "", "", r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid or missing API key.")
 		return
 	}
 	principal, keyID, err := h.auth.Authenticate(rawToken, now)
 	if err != nil {
+		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
 		h.logReject(now, reqID, "", keyID, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid, revoked, or expired API key.")
 		return
 	}
 
-	cfg := h.cfgHolder.Get()
+	releaseLimit, err := h.limiter.Acquire(principal.UserID, principal.RPMLimit, principal.MaxConcurrent)
+	if err != nil {
+		h.logReject(now, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusTooManyRequests, "rate_limited", err.Error())
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Rate or concurrency limit exceeded.")
+		return
+	}
+	defer releaseLimit()
+
 	models := make([]string, 0, len(cfg.Foundry.ModelMappings))
 	for name := range cfg.Foundry.ModelMappings {
 		if principal.AllowsModel(name) {
@@ -159,17 +178,31 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	reqID := audit.NewRequestID(start)
 	cfg := h.cfgHolder.Get()
 
-	// 1. Authenticate caller personal API key (fpk_<key_id>_<secret>).
+	// 1. Pre-auth brute-force protection (ASVS v5.0 V6.3.1) & personal API key authentication.
+	if h.authFailLim.IsLimited(r.RemoteAddr, cfg.Server.AuthFailureRPM) {
+		h.logReject(start, reqID, "", "", r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Too many authentication failures. Please try again later.")
+		return
+	}
 	rawToken, err := auth.ExtractBearer(r.Header.Get("Authorization"))
 	if err != nil {
+		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
 		h.logReject(start, reqID, "", "", r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid or missing API key.")
 		return
 	}
 	principal, keyID, err := h.auth.Authenticate(rawToken, start)
 	if err != nil {
+		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
 		h.logReject(start, reqID, "", keyID, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid, revoked, or expired API key.")
+		return
+	}
+
+	// 1b. Enforce application/json Content-Type on JSON API endpoints (ASVS v5.0 V4.1/V4.2).
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		h.logReject(start, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		writeOpenAIError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "Content-Type must be application/json.")
 		return
 	}
 
@@ -188,11 +221,11 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Parse JSON body to inspect model & stream flag.
+	// 3. Parse JSON body strictly (single JSON object, no trailing tokens) to inspect model & stream flag.
 	var bodyMap map[string]any
-	if err := json.Unmarshal(origBody, &bodyMap); err != nil {
+	if err := decodeStrictJSONObject(origBody, &bodyMap); err != nil {
 		h.logReject(start, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusBadRequest, "invalid_request", "invalid JSON")
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Request body must be valid JSON.")
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Request body must be a valid JSON object.")
 		return
 	}
 	requestedModel, _ := bodyMap["model"].(string)
@@ -600,8 +633,34 @@ func (c *captureReadCloser) Close() error {
 	return err
 }
 
+func isJSONContentType(ct string) bool {
+	if strings.TrimSpace(ct) == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
+
+func decodeStrictJSONObject(data []byte, dst *map[string]any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if *dst == nil {
+		return errors.New("JSON body must be an object")
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }

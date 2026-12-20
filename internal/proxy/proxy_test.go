@@ -237,6 +237,7 @@ func TestProxyMultiEndpointSSEAndAudit(t *testing.T) {
 
 	req403, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"forbidden-model"}`))
 	req403.Header.Set("Authorization", "Bearer "+aliceToken)
+	req403.Header.Set("Content-Type", "application/json")
 	resp403, _ := client.Do(req403)
 	if resp403.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403, got %d", resp403.StatusCode)
@@ -277,6 +278,7 @@ func TestProxyMultiEndpointSSEAndAudit(t *testing.T) {
 	// 5. OpenAI v1 Responses API SSE (/v1/responses) - must NOT inject stream_options & must extract input/output tokens
 	reqResp, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/responses", strings.NewReader(`{"model":"gpt-5","stream":true,"input":"hello"}`))
 	reqResp.Header.Set("Authorization", "Bearer "+aliceToken)
+	reqResp.Header.Set("Content-Type", "application/json")
 	respResp, err := client.Do(reqResp)
 	if err != nil || respResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /v1/responses failed: resp=%v err=%v", respResp, err)
@@ -293,6 +295,7 @@ func TestProxyMultiEndpointSSEAndAudit(t *testing.T) {
 	// 6. Legacy Azure OpenAI on distinct endpoint (gpt-4o -> foundry2)
 	reqLeg, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"legacy"}]}`))
 	reqLeg.Header.Set("Authorization", "Bearer "+aliceToken)
+	reqLeg.Header.Set("Content-Type", "application/json")
 	respLeg, err := client.Do(reqLeg)
 	if err != nil || respLeg.StatusCode != http.StatusOK {
 		t.Fatalf("legacy request failed: resp=%v err=%v", respLeg, err)
@@ -473,6 +476,7 @@ func TestProxyFailClosedRateLimitAndTruncation(t *testing.T) {
 	// 1. Oversized request returns 413 without hitting upstream.
 	bigReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","pad":"`+strings.Repeat("X", 512)+`"}`))
 	bigReq.Header.Set("Authorization", "Bearer "+tok)
+	bigReq.Header.Set("Content-Type", "application/json")
 	bigResp, err := client.Do(bigReq)
 	if err != nil || bigResp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413, got resp=%v err=%v", bigResp, err)
@@ -494,6 +498,7 @@ func TestProxyFailClosedRateLimitAndTruncation(t *testing.T) {
 	// 3. First valid request succeeds with full body delivered to client, while audit marks response_truncated=true.
 	req1, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
 	req1.Header.Set("Authorization", "Bearer "+tok)
+	req1.Header.Set("Content-Type", "application/json")
 	resp1, err := client.Do(req1)
 	if err != nil || resp1.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got resp=%v err=%v", resp1, err)
@@ -507,6 +512,7 @@ func TestProxyFailClosedRateLimitAndTruncation(t *testing.T) {
 	// 4. Second request exceeds RPM=1 -> 429 Too Many Requests.
 	req2, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
 	req2.Header.Set("Authorization", "Bearer "+tok)
+	req2.Header.Set("Content-Type", "application/json")
 	resp2, err := client.Do(req2)
 	if err != nil || resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429, got resp=%v err=%v", resp2, err)
@@ -526,6 +532,7 @@ func TestProxyFailClosedRateLimitAndTruncation(t *testing.T) {
 	al.SetFreeBytesFunc(func(string) (uint64, error) { return 100, nil })
 	req503, _ := http.NewRequest(http.MethodPost, srv2.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
 	req503.Header.Set("Authorization", "Bearer "+tok)
+	req503.Header.Set("Content-Type", "application/json")
 	resp503, err := srv2.Client().Do(req503)
 	if err != nil || resp503.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 Fail-Closed, got resp=%v err=%v", resp503, err)
@@ -743,6 +750,7 @@ func TestProxyUpstreamErrors429_400_503And502(t *testing.T) {
 	postModel := func(model string) (*http.Response, string) {
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"test"}]}`))
 		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("POST %s error: %v", model, err)
@@ -794,11 +802,13 @@ func TestProxyUpstreamErrors429_400_503And502(t *testing.T) {
 		want int
 	}{
 		{`{not-json`, http.StatusBadRequest},
+		{`{"model":"gpt-5"} {"trailing":true}`, http.StatusBadRequest},
 		{`{"messages":[]}`, http.StatusBadRequest},
 		{`{"model":"unmapped-model"}`, http.StatusNotFound},
 	} {
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(tc.body))
 		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -958,6 +968,7 @@ func TestProxyConcurrencyLimit429AndSSEClientAbort(t *testing.T) {
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	req1, _ := http.NewRequestWithContext(ctx1, http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","stream":true}`))
 	req1.Header.Set("Authorization", "Bearer "+tok)
+	req1.Header.Set("Content-Type", "application/json")
 	resp1, err := client.Do(req1)
 	if err != nil || resp1.StatusCode != http.StatusOK {
 		t.Fatalf("SSE #1 failed: resp=%v err=%v", resp1, err)
@@ -970,6 +981,7 @@ func TestProxyConcurrencyLimit429AndSSEClientAbort(t *testing.T) {
 	// 2. While SSE #1 is active, request #2 MUST be rejected with 429 (concurrency limit).
 	req2, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
 	req2.Header.Set("Authorization", "Bearer "+tok)
+	req2.Header.Set("Content-Type", "application/json")
 	resp2, err := client.Do(req2)
 	if err != nil || resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 concurrency limit on #2, got resp=%v err=%v", resp2, err)
@@ -992,6 +1004,7 @@ func TestProxyConcurrencyLimit429AndSSEClientAbort(t *testing.T) {
 	// 4. Request #3 now succeeds.
 	req3, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
 	req3.Header.Set("Authorization", "Bearer "+tok)
+	req3.Header.Set("Content-Type", "application/json")
 	resp3, err := client.Do(req3)
 	if err != nil || resp3.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on #3 after abort release, got resp=%v err=%v", resp3, err)
@@ -1118,6 +1131,7 @@ func TestProxyStreamIdleTimeout(t *testing.T) {
 	start := time.Now()
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","stream":true}`))
 	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := srv.Client().Do(req)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
@@ -1137,6 +1151,204 @@ func TestProxyStreamIdleTimeout(t *testing.T) {
 		t.Fatalf("expected concurrency slot released after idle timeout, got %d", lim.ActiveCount("dave"))
 	}
 }
+
+func TestASVSL2ProxyControlsAndSecurityMiddleware(t *testing.T) {
+	t.Setenv("TEST_ASVS_FOUNDRY_KEY", "foundry-key-asvs")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer upstream.Close()
+
+	tok, keyID, shaHex, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			ListenAddr:                       "127.0.0.1:0",
+			MaxRequestBytes:                  1024 * 1024,
+			MaxResponseCaptureBytes:          1024 * 1024,
+			UpstreamResponseHeaderTimeoutSec: 5,
+			StreamIdleTimeoutSec:             5,
+			AuthFailureRPM:                   2,
+		},
+		Foundry: config.FoundryConfig{
+			DefaultEndpoint: upstream.URL,
+			DefaultAPIStyle: config.APIStyleOpenAIV1,
+			Auth: config.FoundryAuthConfig{
+				Mode:      config.FoundryAuthModeAPIKey,
+				APIKeyEnv: "TEST_ASVS_FOUNDRY_KEY",
+			},
+			ModelMappings: map[string]config.ModelMapping{
+				"gpt-5": {Deployment: "d-gpt5"},
+			},
+		},
+		Audit: config.AuditConfig{
+			EnablePayloadCapture: false,
+			FailureMode:          config.FailureModeGracefulFailClosed,
+		},
+		Users: []config.UserConfig{
+			{
+				UserID:                "alice",
+				RPMLimit:              2,
+				MaxConcurrentRequests: 2,
+				AllowedModels:         []string{"gpt-5"},
+				Keys: []config.KeyConfig{
+					{
+						KeyID:           keyID,
+						APIKeySHA256:    shaHex,
+						ParsedExpiresAt: time.Now().Add(time.Hour),
+					},
+				},
+			},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	slogger := slog.New(slog.NewJSONHandler(&syncWriter{mu: &logMu, w: &logBuf}, nil))
+	al, err := audit.New(cfg.Audit, slogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer al.Shutdown(context.Background())
+
+	fAuth, err := foundry.NewAuthProvider(cfg.Foundry.Auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := config.NewHolder(cfg)
+	h, err := NewHandler(holder, auth.NewAuthenticator(holder, nil), ratelimit.New(), al, fAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	mux.HandleFunc("GET /panic-test", func(w http.ResponseWriter, r *http.Request) {
+		panic("sensitive internal boom")
+	})
+
+	wrapped := SecurityMiddleware(mux, true, al)
+	srv := httptest.NewServer(wrapped)
+	defer srv.Close()
+	client := srv.Client()
+
+	// 1. Security headers (V3.4.1 HSTS, V3.4.4 nosniff, V3.4.5 Referrer-Policy, V3.4.6 XFO, V14.3 Cache-Control)
+	hz, err := client.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hz.Body.Close()
+	if hz.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header: %q", hz.Header.Get("X-Content-Type-Options"))
+	}
+	if hz.Header.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing Referrer-Policy: %q", hz.Header.Get("Referrer-Policy"))
+	}
+	if hz.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing X-Frame-Options: %q", hz.Header.Get("X-Frame-Options"))
+	}
+	if hz.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing Cache-Control: %q", hz.Header.Get("Cache-Control"))
+	}
+	if !strings.Contains(hz.Header.Get("Strict-Transport-Security"), "max-age=31536000") {
+		t.Fatalf("missing HSTS header: %q", hz.Header.Get("Strict-Transport-Security"))
+	}
+
+	// 2. Panic recovery (V16.5): must return generic 500 without leaking panic string and emit audit log.
+	pResp, err := client.Get(srv.URL + "/panic-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pBody, _ := io.ReadAll(pResp.Body)
+	pResp.Body.Close()
+	if pResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on panic, got %d", pResp.StatusCode)
+	}
+	if strings.Contains(string(pBody), "sensitive internal boom") {
+		t.Fatalf("panic recovery leaked internal message: %s", string(pBody))
+	}
+
+	// 3. Content-Type validation (V4.1/V4.2): non-JSON returns 415; application/json; charset=utf-8 succeeds.
+	req415, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
+	req415.Header.Set("Authorization", "Bearer "+tok)
+	req415.Header.Set("Content-Type", "text/plain")
+	resp415, err := client.Do(req415)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp415.Body.Close()
+	if resp415.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain, got %d", resp415.StatusCode)
+	}
+
+	reqJSON, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
+	reqJSON.Header.Set("Authorization", "Bearer "+tok)
+	reqJSON.Header.Set("Content-Type", "application/json; charset=utf-8")
+	respJSON, err := client.Do(reqJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respJSON.Body.Close()
+	if respJSON.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for application/json; charset=utf-8, got %d", respJSON.StatusCode)
+	}
+
+	// 4. GET /v1/models enforces per-user RPM (V2.2): RPM=2 -> 1st chat used 1 token, 1st /v1/models uses 2nd, next /v1/models -> 429.
+	m1, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models", nil)
+	m1.Header.Set("Authorization", "Bearer "+tok)
+	mr1, _ := client.Do(m1)
+	mr1.Body.Close()
+	if mr1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on first /v1/models, got %d", mr1.StatusCode)
+	}
+	m2, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models", nil)
+	m2.Header.Set("Authorization", "Bearer "+tok)
+	mr2, _ := client.Do(m2)
+	mr2.Body.Close()
+	if mr2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on /v1/models RPM exhaustion, got %d", mr2.StatusCode)
+	}
+
+	// 5. Pre-auth IP brute-force protection (V6.3.1): AuthFailureRPM=2 -> 2x 401, then 3rd returns 429.
+	for i := 0; i < 2; i++ {
+		bad, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
+		bad.Header.Set("Authorization", "Bearer fpk_k_bad_secret")
+		bad.Header.Set("Content-Type", "application/json")
+		r, err := client.Do(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, r.StatusCode)
+		}
+	}
+	blocked, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
+	blocked.Header.Set("Authorization", "Bearer fpk_k_bad_secret")
+	blocked.Header.Set("Content-Type", "application/json")
+	rb, err := client.Do(blocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb.Body.Close()
+	if rb.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after repeated auth failures, got %d", rb.StatusCode)
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	for _, want := range []string{"http_panic", "unsupported_media_type", "auth_rate_limited"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in audit logs:\n%s", want, logs)
+		}
+	}
+}
+
 
 
 

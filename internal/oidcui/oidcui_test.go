@@ -243,10 +243,10 @@ func TestOIDCLoginIssueAndRevokePAT(t *testing.T) {
 		t.Fatalf("issued token failed ParseToken: %q", issuedToken)
 	}
 
-	// 4. Verify the issued PAT authenticates via auth.Authenticator.
+	// 4. Verify the issued PAT authenticates via auth.Authenticator under immutable OIDC sub (ASVS v5.0 V10.5.2).
 	authenticator := auth.NewAuthenticator(holder, store)
 	principal, gotID, err := authenticator.Authenticate(issuedToken, time.Now().UTC())
-	if err != nil || gotID != keyID || principal.UserID != "alice@example.co.jp" {
+	if err != nil || gotID != keyID || principal.UserID != "sub-alice" {
 		t.Fatalf("Authenticate issued PAT failed: p=%+v id=%q err=%v", principal, gotID, err)
 	}
 
@@ -267,11 +267,292 @@ func TestOIDCLoginIssueAndRevokePAT(t *testing.T) {
 		t.Fatalf("expected ErrKeyRevoked after UI revocation, got %v", err)
 	}
 
-	// 6. Verify Control Plane audit logs recorded oidc_login, pat_issued, pat_revoked.
+	// 6. Verify Control Plane audit logs recorded oidc_login, csrf_rejected, pat_issued, pat_revoked.
 	logs := logBuf.String()
-	for _, action := range []string{"oidc_login", "pat_issued", "pat_revoked"} {
+	for _, action := range []string{"oidc_login", "csrf_rejected", "pat_issued", "pat_revoked"} {
 		if !strings.Contains(logs, action) {
 			t.Fatalf("expected control_event %q in audit logs:\n%s", action, logs)
+		}
+	}
+}
+
+func TestOIDC_ASVSL2_SessionLifecycleCSPAndReplayDefense(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	const kid = "asvs-key-1"
+	const clientID = "asvs-client"
+	const clientSecret = "asvs-secret"
+
+	var idpMu sync.Mutex
+	var savedNonce, savedChallenge, idpURL string
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                                idpURL,
+				"authorization_endpoint":                idpURL + "/authorize",
+				"token_endpoint":                        idpURL + "/token",
+				"jwks_uri":                              idpURL + "/jwks",
+				"id_token_signing_alg_values_supported": []string{"RS256"},
+			})
+		case "/jwks":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
+					"n": base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaKey.E)).Bytes()),
+				}},
+			})
+		case "/authorize":
+			q := r.URL.Query()
+			idpMu.Lock()
+			savedNonce = q.Get("nonce")
+			savedChallenge = q.Get("code_challenge")
+			idpMu.Unlock()
+			redir, _ := url.Parse(q.Get("redirect_uri"))
+			rq := redir.Query()
+			rq.Set("code", "code-xyz")
+			rq.Set("state", q.Get("state"))
+			redir.RawQuery = rq.Encode()
+			http.Redirect(w, r, redir.String(), http.StatusFound)
+		case "/token":
+			_ = r.ParseForm()
+			verifier := r.FormValue("code_verifier")
+			sum := sha256.Sum256([]byte(verifier))
+			gotChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+			idpMu.Lock()
+			wantChallenge := savedChallenge
+			nonce := savedNonce
+			idpMu.Unlock()
+			if gotChallenge != wantChallenge {
+				http.Error(w, "PKCE mismatch", http.StatusBadRequest)
+				return
+			}
+			// Token expiry uses real time so go-oidc verifier accepts it.
+			rt := time.Now().UTC()
+			idTok := signRS256JWT(t, rsaKey, kid, map[string]any{
+				"iss":                idpURL,
+				"sub":                "immutable-sub-999",
+				"aud":                clientID,
+				"exp":                rt.Add(time.Hour).Unix(),
+				"iat":                rt.Unix(),
+				"nonce":              nonce,
+				"preferred_username": "bob@example.co.jp",
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok", "token_type": "Bearer", "expires_in": 3600, "id_token": idTok,
+			})
+		}
+	}))
+	defer idp.Close()
+	idpURL = idp.URL
+
+	t.Setenv("TEST_ASVS_OIDC_SECRET", clientSecret)
+	t.Setenv("TEST_ASVS_SESSION_KEY", "abcdef0123456789abcdef0123456789abcdef0123456789")
+
+	store, err := patstore.Open(filepath.Join(t.TempDir(), "pats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	auditLogger, err := audit.New(config.AuditConfig{EnablePayloadCapture: false}, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auditLogger.Shutdown(context.Background())
+
+	mux := http.NewServeMux()
+	appSrv := httptest.NewServer(mux)
+	defer appSrv.Close()
+
+	cfg := &config.Config{
+		OIDC: config.OIDCConfig{
+			Enabled:                      true,
+			IssuerURL:                    idpURL,
+			ClientID:                     clientID,
+			ClientSecretEnv:              "TEST_ASVS_OIDC_SECRET",
+			RedirectURL:                  appSrv.URL + "/auth/callback",
+			SessionKeyEnv:                "TEST_ASVS_SESSION_KEY",
+			SessionIdleTimeoutMin:        10,
+			SessionMaxLifetimeMin:        60,
+			PATStorePath:                 filepath.Join(t.TempDir(), "pats.json"),
+			PATMaxTTLDays:                90,
+			DefaultRPMLimit:              60,
+			DefaultMaxConcurrentRequests: 4,
+			DefaultAllowedModels:         []string{"gpt-5"},
+		},
+	}
+	holder := config.NewHolder(cfg)
+	uiHandler, err := New(context.Background(), holder, store, auditLogger, &Options{
+		HTTPClient: idp.Client(),
+		NowFn:      getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiHandler.RegisterRoutes(mux)
+
+	// 1. Login and inspect CSP nonce (V3.4.3: no 'unsafe-inline', has nonce + object-src 'none' + base-uri 'none').
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar}
+	resp, err := browser.Get(appSrv.URL + "/auth/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	csp := resp.Header.Get("Content-Security-Policy")
+	if strings.Contains(csp, "unsafe-inline") || !strings.Contains(csp, "style-src 'nonce-") || !strings.Contains(csp, "object-src 'none'") || !strings.Contains(csp, "base-uri 'none'") {
+		t.Fatalf("CSP does not meet ASVS v5.0 L2 V3.4.3: %q", csp)
+	}
+
+	csrfRe := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+	csrfToken := string(csrfRe.FindSubmatch(body)[1])
+
+	// Snapshot session cookie to test post-logout replay (V7.4.1).
+	u, _ := url.Parse(appSrv.URL)
+	var copiedCookie *http.Cookie
+	for _, c := range jar.Cookies(u) {
+		if c.Name == sessionCookieBaseName {
+			cp := *c
+			copiedCookie = &cp
+		}
+	}
+	if copiedCookie == nil {
+		t.Fatal("session cookie not found")
+	}
+
+	// 2. Control characters in PAT label must be rejected with 400 (V2.1).
+	badLabel, _ := browser.PostForm(appSrv.URL+"/ui/pats", url.Values{
+		"csrf_token": {csrfToken},
+		"label":      {"bad\r\nlabel"},
+		"ttl_days":   {"10"},
+	})
+	badLabel.Body.Close()
+	if badLabel.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on control chars in label, got %d", badLabel.StatusCode)
+	}
+
+	// 3. Cross-origin Sec-Fetch-Site must be rejected with 403 (V3.5).
+	crossReq, _ := http.NewRequest(http.MethodPost, appSrv.URL+"/ui/pats", strings.NewReader(url.Values{
+		"csrf_token": {csrfToken},
+		"ttl_days":   {"10"},
+	}.Encode()))
+	crossReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	crossReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossResp, err := browser.Do(crossReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossResp.Body.Close()
+	if crossResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-site Sec-Fetch-Site, got %d", crossResp.StatusCode)
+	}
+
+	// 4. Logout must invalidate session on server side; replaying copied cookie MUST fail (V7.4.1).
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	logoutReq, _ := http.NewRequest(http.MethodPost, appSrv.URL+"/auth/logout", strings.NewReader(url.Values{
+		"csrf_token": {csrfToken},
+	}.Encode()))
+	logoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	logoutReq.AddCookie(copiedCookie)
+	logoutResp, err := noRedirectClient.Do(logoutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 on logout, got %d", logoutResp.StatusCode)
+	}
+
+	replayReq, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/ui/", nil)
+	replayReq.AddCookie(copiedCookie)
+	replayResp, err := noRedirectClient.Do(replayReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusFound || replayResp.Header.Get("Location") != "/auth/login" {
+		t.Fatalf("expected replayed logged-out cookie to redirect to /auth/login, got %d loc=%q", replayResp.StatusCode, replayResp.Header.Get("Location"))
+	}
+
+	// 5. Server-side idle timeout (V7.3.1): login again, advance 11 min (> 10 min idle) -> session expires.
+	jar2, _ := cookiejar.New(nil)
+	browser2 := &http.Client{Jar: jar2}
+	r2, err := browser2.Get(appSrv.URL + "/auth/login")
+	if err != nil || r2.StatusCode != http.StatusOK {
+		t.Fatalf("second login failed: resp=%v err=%v", r2, err)
+	}
+	r2.Body.Close()
+
+	advance(11 * time.Minute)
+	var idleCookie *http.Cookie
+	for _, c := range jar2.Cookies(u) {
+		if c.Name == sessionCookieBaseName {
+			cp := *c
+			idleCookie = &cp
+		}
+	}
+	idleReq, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/ui/", nil)
+	idleReq.AddCookie(idleCookie)
+	idleResp, err := noRedirectClient.Do(idleReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idleResp.Body.Close()
+	if idleResp.StatusCode != http.StatusFound || idleResp.Header.Get("Location") != "/auth/login" {
+		t.Fatalf("expected idle-expired session to redirect to /auth/login, got %d", idleResp.StatusCode)
+	}
+
+	// 6. IdP error callback must return 401 and log oidc_login_failed (V10.2 / V16.3).
+	errResp, err := noRedirectClient.Get(appSrv.URL + "/auth/callback?error=access_denied&error_description=<script>alert(1)</script>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errBody, _ := io.ReadAll(errResp.Body)
+	errResp.Body.Close()
+	if errResp.StatusCode != http.StatusUnauthorized || strings.Contains(string(errBody), "<script>") {
+		t.Fatalf("unexpected IdP error handling: status=%d body=%s", errResp.StatusCode, string(errBody))
+	}
+
+	// 7. Verify __Host- cookie prefix is automatically selected for HTTPS redirect_url (V3.3.1/V3.3.3).
+	httpsCfg := *cfg
+	httpsCfg.OIDC.RedirectURL = "https://proxy.example.co.jp:8443/auth/callback"
+	httpsHandler, err := New(context.Background(), config.NewHolder(&httpsCfg), store, auditLogger, &Options{
+		HTTPClient: idp.Client(),
+		NowFn:      getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(httpsHandler.sessionCookieName, "__Host-") || !strings.HasPrefix(httpsHandler.loginCookieName, "__Host-") {
+		t.Fatalf("expected __Host- cookie prefixes for HTTPS, got %q / %q", httpsHandler.sessionCookieName, httpsHandler.loginCookieName)
+	}
+
+	logs := logBuf.String()
+	for _, want := range []string{"oidc_logout", "session_expired", "oidc_login_failed", "csrf_rejected"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in audit logs:\n%s", want, logs)
 		}
 	}
 }

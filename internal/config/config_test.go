@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -134,6 +136,17 @@ func TestParseValidationErrors(t *testing.T) {
 			wantSub: "failure_mode",
 		},
 		{
+			name: "non-loopback http foundry endpoint rejected",
+			json: `{
+				"foundry": {
+					"default_endpoint": "http://example.openai.azure.com",
+					"auth": {"mode": "api_key", "api_key_env": "KEY"},
+					"model_mappings": {"m1": {"deployment": "d1"}}
+				}
+			}`,
+			wantSub: "must use https scheme",
+		},
+		{
 			name: "duplicate key_id",
 			json: `{
 				"foundry": {
@@ -172,4 +185,22 @@ func TestConfigExampleFileIsValid(t *testing.T) {
 		t.Fatalf("unexpected defaults in config.example.json: tls=%v mode=%s", cfg.Server.TLS.Enabled, cfg.Audit.FailureMode)
 	}
 }
+
+func TestLoadSecretFromCredentialsDirectory(t *testing.T) {
+	credDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(credDir, "foundry_api_key"), []byte("cred-secret-value\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+	t.Setenv("FOUNDRY_API_KEY", "env-fallback-value")
+
+	got, err := LoadSecret("FOUNDRY_API_KEY")
+	if err != nil {
+		t.Fatalf("LoadSecret failed: %v", err)
+	}
+	if got != "cred-secret-value" {
+		t.Fatalf("expected systemd credential precedence, got %q", got)
+	}
+}
+
 

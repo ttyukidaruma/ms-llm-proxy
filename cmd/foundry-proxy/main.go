@@ -163,7 +163,7 @@ func runServe(args []string, stdout io.Writer) error {
 	// WriteTimeout MUST be 0 so long-running SSE streams are never severed mid-response.
 	srv := &http.Server{
 		Addr:              cfg.Server.ListenAddr,
-		Handler:           mux,
+		Handler:           proxy.SecurityMiddleware(mux, cfg.Server.TLS.Enabled, auditLogger),
 		ReadHeaderTimeout: time.Duration(cfg.Server.ReadHeaderTimeoutSec) * time.Second,
 		IdleTimeout:       time.Duration(cfg.Server.IdleTimeoutSec) * time.Second,
 		WriteTimeout:      0,

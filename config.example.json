@@ -13,7 +13,8 @@
     "read_header_timeout_sec": 10,
     "idle_timeout_sec": 120,
     "upstream_response_header_timeout_sec": 60,
-    "stream_idle_timeout_sec": 120
+    "stream_idle_timeout_sec": 120,
+    "auth_failure_rpm": 30
   },
   "foundry": {
     "default_endpoint": "https://example-resource.openai.azure.com",
@@ -63,6 +64,8 @@
     "client_secret_env": "ENTRA_CLIENT_SECRET",
     "redirect_url": "https://llm-proxy.internal.example.co.jp:8443/auth/callback",
     "session_key_env": "PROXY_SESSION_KEY",
+    "session_idle_timeout_min": 30,
+    "session_max_lifetime_min": 480,
     "pat_store_path": "/var/lib/foundry-proxy/pats.json",
     "pat_max_ttl_days": 90,
     "default_rpm_limit": 60,

@@ -42,3 +42,23 @@ func TestRPMAndConcurrencyLimits(t *testing.T) {
 		t.Fatalf("expected ErrRPMLimitExceeded on bob #3, got %v", err)
 	}
 }
+
+func TestIPRateLimiter(t *testing.T) {
+	lim := NewIPRateLimiter()
+	if lim.IsLimited("10.0.0.5:12345", 2) {
+		t.Fatal("fresh IP should not be limited")
+	}
+	if !lim.Allow("10.0.0.5:12345", 2) || !lim.Allow("10.0.0.5:54321", 2) {
+		t.Fatal("first two attempts from same IP across ports should be allowed")
+	}
+	if !lim.IsLimited("10.0.0.5:9999", 2) {
+		t.Fatal("IP should now be limited after exhausting quota")
+	}
+	if lim.Allow("10.0.0.5:9999", 2) {
+		t.Fatal("third attempt from same IP should be denied")
+	}
+	if !lim.Allow("10.0.0.6:1111", 2) {
+		t.Fatal("different IP should remain unaffected")
+	}
+}
+

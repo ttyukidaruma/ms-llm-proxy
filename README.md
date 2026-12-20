@@ -1,8 +1,9 @@
 # Microsoft Foundry LLM Proxy
 
-FISC 安全対策基準に準拠した、Microsoft Foundry 専用軽量 LLM プロキシです。
+**OWASP ASVS v5.0 Level 2** 準拠を目標に設計した、Microsoft Foundry 専用軽量 LLM プロキシです。
 
-設計・要件仕様の詳細は [docs/microsoft_foundry_llm_proxy.md](docs/microsoft_foundry_llm_proxy.md) を参照してください。
+- 設計・要件仕様: [docs/microsoft_foundry_llm_proxy.md](docs/microsoft_foundry_llm_proxy.md)
+- OWASP ASVS v5.0（Level 2 / Level 3）ギャップ分析・対応表: [docs/asvs_v5_gap_analysis.md](docs/asvs_v5_gap_analysis.md)
 
 ## 主な機能
 - **HTTPS (TLS 1.2/1.3) 単体終端 & 任意 mTLS**: `SIGHUP` による証明書・設定の無停止リロード対応

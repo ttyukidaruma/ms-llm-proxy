@@ -9,9 +9,11 @@ User=foundry-proxy
 Group=foundry-proxy
 UMask=0077
 
-# Load secrets via systemd credentials or protected EnvironmentFile
+# Load secrets via systemd credentials (preferred, read via CREDENTIALS_DIRECTORY) or protected EnvironmentFile
 EnvironmentFile=-/etc/foundry-proxy/secrets.env
 # LoadCredential=foundry_api_key:/etc/credstore.encrypted/foundry_api_key
+# LoadCredential=entra_client_secret:/etc/credstore.encrypted/entra_client_secret
+# LoadCredential=proxy_session_key:/etc/credstore.encrypted/proxy_session_key
 
 ExecStart=/usr/local/bin/foundry-proxy serve --config /etc/foundry-proxy/config.json
 ExecReload=/bin/kill -HUP $MAINPID
@@ -20,7 +22,7 @@ Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=35s
 
-# Security Hardening (FISC Security Guidelines compliant)
+# Security Hardening (OWASP ASVS v5.0 Level 2 target)
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes

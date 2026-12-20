@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -44,6 +45,7 @@ type ServerConfig struct {
 	IdleTimeoutSec                   int       `json:"idle_timeout_sec"`
 	UpstreamResponseHeaderTimeoutSec int       `json:"upstream_response_header_timeout_sec"`
 	StreamIdleTimeoutSec             int       `json:"stream_idle_timeout_sec"`
+	AuthFailureRPM                   int       `json:"auth_failure_rpm,omitempty"`
 }
 
 // TLSConfig configures server-side TLS and optional mTLS.
@@ -115,6 +117,8 @@ type OIDCConfig struct {
 	ClientSecretEnv              string   `json:"client_secret_env"`
 	RedirectURL                  string   `json:"redirect_url"`
 	SessionKeyEnv                string   `json:"session_key_env"`
+	SessionIdleTimeoutMin        int      `json:"session_idle_timeout_min,omitempty"`
+	SessionMaxLifetimeMin        int      `json:"session_max_lifetime_min,omitempty"`
 	PATStorePath                 string   `json:"pat_store_path"`
 	PATMaxTTLDays                int      `json:"pat_max_ttl_days"`
 	DefaultRPMLimit              int      `json:"default_rpm_limit"`
@@ -191,6 +195,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Server.StreamIdleTimeoutSec <= 0 {
 		c.Server.StreamIdleTimeoutSec = 120
 	}
+	if c.Server.AuthFailureRPM <= 0 {
+		c.Server.AuthFailureRPM = 30
+	}
 
 	if c.Foundry.DefaultAPIStyle == "" {
 		c.Foundry.DefaultAPIStyle = APIStyleOpenAIV1
@@ -218,6 +225,12 @@ func (c *Config) ApplyDefaults() {
 		c.Audit.MaxConsecutiveErrors = 3
 	}
 
+	if c.OIDC.SessionIdleTimeoutMin <= 0 {
+		c.OIDC.SessionIdleTimeoutMin = 30
+	}
+	if c.OIDC.SessionMaxLifetimeMin <= 0 {
+		c.OIDC.SessionMaxLifetimeMin = 480
+	}
 	if c.OIDC.PATMaxTTLDays <= 0 {
 		c.OIDC.PATMaxTTLDays = 90
 	}
@@ -249,7 +262,7 @@ func (c *Config) Validate() error {
 	}
 
 	if c.Foundry.DefaultEndpoint != "" {
-		if err := validateHTTPURL(c.Foundry.DefaultEndpoint); err != nil {
+		if err := validateSecureEndpointURL(c.Foundry.DefaultEndpoint); err != nil {
 			errs = append(errs, fmt.Errorf("foundry.default_endpoint: %w", err))
 		}
 	}
@@ -290,7 +303,7 @@ func (c *Config) Validate() error {
 		}
 		if endpoint == "" {
 			errs = append(errs, fmt.Errorf("foundry.model_mappings[%q]: endpoint or default_endpoint is required", model))
-		} else if err := validateHTTPURL(endpoint); err != nil {
+		} else if err := validateSecureEndpointURL(endpoint); err != nil {
 			errs = append(errs, fmt.Errorf("foundry.model_mappings[%q].endpoint: %w", model, err))
 		}
 		style := mapping.APIStyle
@@ -321,7 +334,7 @@ func (c *Config) Validate() error {
 	}
 
 	if c.OIDC.Enabled {
-		if err := validateHTTPURL(c.OIDC.IssuerURL); err != nil {
+		if err := validateSecureEndpointURL(c.OIDC.IssuerURL); err != nil {
 			errs = append(errs, fmt.Errorf("oidc.issuer_url: %w", err))
 		}
 		if strings.TrimSpace(c.OIDC.ClientID) == "" {
@@ -330,7 +343,7 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(c.OIDC.ClientSecretEnv) == "" {
 			errs = append(errs, errors.New("oidc.client_secret_env is required when oidc.enabled is true"))
 		}
-		if err := validateHTTPURL(c.OIDC.RedirectURL); err != nil {
+		if err := validateSecureEndpointURL(c.OIDC.RedirectURL); err != nil {
 			errs = append(errs, fmt.Errorf("oidc.redirect_url: %w", err))
 		}
 		if strings.TrimSpace(c.OIDC.SessionKeyEnv) == "" {
@@ -446,6 +459,26 @@ func validateHTTPURL(raw string) error {
 		return fmt.Errorf("must be a valid http or https URL: %q", raw)
 	}
 	return nil
+}
+
+// validateSecureEndpointURL enforces https:// for all non-loopback hosts (ASVS v5.0 V12.1/V12.2).
+// Loopback hosts (localhost, 127.0.0.1, ::1) remain permitted over http:// for local testing.
+func validateSecureEndpointURL(raw string) error {
+	if err := validateHTTPURL(raw); err != nil {
+		return err
+	}
+	u, _ := url.Parse(raw)
+	if strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("must use https scheme for non-loopback host: %q", raw)
 }
 
 // Holder provides lock-free hot-reloading of Config snapshots.

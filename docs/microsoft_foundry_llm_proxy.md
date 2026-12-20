@@ -1,12 +1,12 @@
 # Microsoft Foundry 専用 LLM プロキシ（InnerSource）設計・要件仕様書
 
-本ドキュメントは、Linux サーバ上で動作する **Microsoft Foundry 専用軽量 LLM プロキシ** の設計・要件仕様書です。組織内利用（InnerSource）を主目的とし、FISC 安全対策基準に準拠したセキュリティ要件への最適化を最優先として、全マイルストーン（Phase 1〜3）の実装・テストの一次仕様として使用します。
+本ドキュメントは、Linux サーバ上で動作する **Microsoft Foundry 専用軽量 LLM プロキシ** の設計・要件仕様書です。組織内利用（InnerSource）を主目的とし、**OWASP ASVS v5.0 Level 2** への準拠をセキュリティ目標として、全マイルストーン（Phase 1〜3）の実装・テストの一次仕様として使用します。
 
 ---
 
 ## 1. プロジェクト概要・コンセプト
 
-Visual Studio Code からコーディングエージェントサーバ（**OpenCode**）経由で **Microsoft Foundry** の LLM を利用する開発環境において、API キー／トークンの秘匿、TLS 終端、利用者認証、レート・同時実行制御、および FISC 安全対策基準に準拠した改ざん検知可能な証跡管理を実現する軽量プロキシを構築する。
+Visual Studio Code からコーディングエージェントサーバ（**OpenCode**）経由で **Microsoft Foundry** の LLM を利用する開発環境において、API キー／トークンの秘匿、TLS 終端、利用者認証、レート・同時実行制御、および **OWASP ASVS v5.0 Level 2** を目標とした改ざん検知可能な証跡管理を実現する軽量プロキシを構築する。
 
 ### 設計原則
 1. **Minimal & Audited Dependency（暗号・認証プロトコルの自前実装禁止）**
@@ -151,7 +151,7 @@ Visual Studio Code からコーディングエージェントサーバ（**OpenC
 
 ---
 
-## 5. 2層分離監査ログ設計（FISC 安全対策基準準拠）
+## 5. 2層分離監査ログ設計（OWASP ASVS v5.0 V16 対応）
 
 OpenCode 等のコーディングエージェントは 1 リクエストあたり 100KB〜数百KB のプロンプトを送信するため、ログ基盤の破損や SIEM 課金爆発を防ぎつつ証跡の完全性と改ざん検知を担保するため、以下の 2 層構造を採用する。
 

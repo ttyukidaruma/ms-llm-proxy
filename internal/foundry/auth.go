@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,11 +48,11 @@ type StaticAPIKeyProvider struct {
 	apiKey  string
 }
 
-// NewStaticAPIKeyProvider loads the API key from envName at startup.
+// NewStaticAPIKeyProvider loads the API key from systemd CREDENTIALS_DIRECTORY or envName at startup.
 func NewStaticAPIKeyProvider(envName string) (*StaticAPIKeyProvider, error) {
-	val := strings.TrimSpace(os.Getenv(envName))
-	if val == "" {
-		return nil, fmt.Errorf("foundry API key env %q is not set or empty", envName)
+	val, err := config.LoadSecret(envName)
+	if err != nil {
+		return nil, fmt.Errorf("foundry API key (%s): %w", envName, err)
 	}
 	return &StaticAPIKeyProvider{
 		envName: envName,

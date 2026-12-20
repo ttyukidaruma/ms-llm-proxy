@@ -17,6 +17,7 @@ import (
 type Record struct {
 	KeyID         string     `json:"key_id"`
 	UserID        string     `json:"user_id"`
+	DisplayName   string     `json:"display_name,omitempty"`
 	APIKeySHA256  string     `json:"api_key_sha256"`
 	Label         string     `json:"label,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
