@@ -556,3 +556,207 @@ func TestOIDC_ASVSL2_SessionLifecycleCSPAndReplayDefense(t *testing.T) {
 		}
 	}
 }
+
+func TestOIDC_UsabilityImprovements_ASVSL2Compliant(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	const kid = "ux-key-1"
+	const clientID = "ux-client"
+	const clientSecret = "ux-secret"
+
+	var idpMu sync.Mutex
+	var savedNonce, savedChallenge, idpURL string
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                                idpURL,
+				"authorization_endpoint":                idpURL + "/authorize",
+				"token_endpoint":                        idpURL + "/token",
+				"jwks_uri":                              idpURL + "/jwks",
+				"id_token_signing_alg_values_supported": []string{"RS256"},
+			})
+		case "/jwks":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
+					"n": base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaKey.E)).Bytes()),
+				}},
+			})
+		case "/authorize":
+			q := r.URL.Query()
+			idpMu.Lock()
+			savedNonce = q.Get("nonce")
+			savedChallenge = q.Get("code_challenge")
+			idpMu.Unlock()
+			redir, _ := url.Parse(q.Get("redirect_uri"))
+			rq := redir.Query()
+			rq.Set("code", "code-ux")
+			rq.Set("state", q.Get("state"))
+			redir.RawQuery = rq.Encode()
+			http.Redirect(w, r, redir.String(), http.StatusFound)
+		case "/token":
+			_ = r.ParseForm()
+			verifier := r.FormValue("code_verifier")
+			sum := sha256.Sum256([]byte(verifier))
+			gotChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+			idpMu.Lock()
+			wantChallenge := savedChallenge
+			nonce := savedNonce
+			idpMu.Unlock()
+			if gotChallenge != wantChallenge {
+				http.Error(w, "PKCE mismatch", http.StatusBadRequest)
+				return
+			}
+			rt := time.Now().UTC()
+			idTok := signRS256JWT(t, rsaKey, kid, map[string]any{
+				"iss":                idpURL,
+				"sub":                "sub-ux-user",
+				"aud":                clientID,
+				"exp":                rt.Add(time.Hour).Unix(),
+				"iat":                rt.Unix(),
+				"nonce":              nonce,
+				"preferred_username": "ux@example.co.jp",
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok", "token_type": "Bearer", "expires_in": 3600, "id_token": idTok,
+			})
+		}
+	}))
+	defer idp.Close()
+	idpURL = idp.URL
+
+	t.Setenv("TEST_UX_OIDC_SECRET", clientSecret)
+	t.Setenv("TEST_UX_SESSION_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef")
+
+	store, err := patstore.Open(filepath.Join(t.TempDir(), "pats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-seed an already-expired PAT for sub-ux-user.
+	if err := store.Create(patstore.Record{
+		KeyID:        "k_expired1",
+		UserID:       "sub-ux-user",
+		DisplayName:  "ux@example.co.jp",
+		APIKeySHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		Label:        "old-laptop",
+		CreatedAt:    now.Add(-48 * time.Hour),
+		ExpiresAt:    now.Add(-1 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	auditLogger, err := audit.New(config.AuditConfig{EnablePayloadCapture: false}, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auditLogger.Shutdown(context.Background())
+
+	mux := http.NewServeMux()
+	appSrv := httptest.NewServer(mux)
+	defer appSrv.Close()
+
+	cfg := &config.Config{
+		OIDC: config.OIDCConfig{
+			Enabled:                      true,
+			IssuerURL:                    idpURL,
+			ClientID:                     clientID,
+			ClientSecretEnv:              "TEST_UX_OIDC_SECRET",
+			RedirectURL:                  appSrv.URL + "/auth/callback",
+			SessionKeyEnv:                "TEST_UX_SESSION_KEY",
+			SessionIdleTimeoutMin:        60,
+			SessionMaxLifetimeMin:        1440,
+			PATStorePath:                 filepath.Join(t.TempDir(), "pats.json"),
+			PATMaxTTLDays:                45,
+			DefaultRPMLimit:              180,
+			DefaultMaxConcurrentRequests: 16,
+			DefaultAllowedModels:         []string{"gpt-5"},
+		},
+	}
+	holder := config.NewHolder(cfg)
+	uiHandler, err := New(context.Background(), holder, store, auditLogger, &Options{
+		HTTPClient: idp.Client(),
+		NowFn:      getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiHandler.RegisterRoutes(mux)
+
+	// 1. POST /ui/pats without a valid session must return 401 with HTML re-login link and strict CSP.
+	unauthResp, err := http.PostForm(appSrv.URL+"/ui/pats", url.Values{"ttl_days": {"10"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthBody, _ := io.ReadAll(unauthResp.Body)
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated POST /ui/pats, got %d", unauthResp.StatusCode)
+	}
+	if !strings.Contains(string(unauthBody), `href="/auth/login"`) {
+		t.Fatalf("expected re-login link in 401 HTML, got: %s", string(unauthBody))
+	}
+	if csp := unauthResp.Header.Get("Content-Security-Policy"); strings.Contains(csp, "unsafe-inline") || !strings.Contains(csp, "style-src 'nonce-") {
+		t.Fatalf("unexpected CSP on 401 page: %q", csp)
+	}
+
+	// 2. Login and verify Expired PAT status, session expiry display, and capped TTL default.
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar}
+	resp, err := browser.Get(appSrv.URL + "/auth/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dashBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	dashHTML := string(dashBytes)
+	if !strings.Contains(dashHTML, "status-expired\">Expired</span>") {
+		t.Fatalf("expected Expired badge for expired PAT, got:\n%s", dashHTML)
+	}
+	if strings.Contains(dashHTML, `value="k_expired1"`) {
+		t.Fatalf("did not expect Revoke form for already-expired PAT")
+	}
+	if !strings.Contains(dashHTML, "Session expires:") || !strings.Contains(dashHTML, "idle timeout: 60 min") {
+		t.Fatalf("expected session expiration metadata on dashboard, got:\n%s", dashHTML)
+	}
+	if !strings.Contains(dashHTML, `value="45"`) {
+		t.Fatalf("expected default TTL input capped at pat_max_ttl_days (45), got:\n%s", dashHTML)
+	}
+
+	// 3. Issue a new PAT and verify copy buttons, env snippet, and nonce-bound script-src CSP.
+	csrfRe := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+	csrfToken := string(csrfRe.FindSubmatch(dashBytes)[1])
+	createResp, err := browser.PostForm(appSrv.URL+"/ui/pats", url.Values{
+		"csrf_token": {csrfToken},
+		"label":      {"new-cli"},
+		"ttl_days":   {"30"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createBytes, _ := io.ReadAll(createResp.Body)
+	createResp.Body.Close()
+	createHTML := string(createBytes)
+	createCSP := createResp.Header.Get("Content-Security-Policy")
+	if strings.Contains(createCSP, "unsafe-inline") || !strings.Contains(createCSP, "script-src 'nonce-") || !strings.Contains(createCSP, "style-src 'nonce-") {
+		t.Fatalf("expected nonce-bound script-src and style-src without unsafe-inline, got: %q", createCSP)
+	}
+	if !strings.Contains(createHTML, `id="copy-pat-btn"`) || !strings.Contains(createHTML, "OPENAI_BASE_URL") || !strings.Contains(createHTML, "OPENAI_API_KEY") {
+		t.Fatalf("expected copy button and quick setup snippet on PAT issuance response:\n%s", createHTML)
+	}
+}
