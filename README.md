@@ -61,6 +61,35 @@ export FOUNDRY_API_KEY="<your-foundry-api-key>"
 kill -HUP <pid>
 ```
 
+### 5. OpenCode v2 からの接続設定例（`opencode.json`）
+OpenCode v2（`@opencode/cli`）からは `@ai-sdk/openai-compatible` プロバイダとして接続します（OpenCode 側には個人 PAT のみを渡し、Foundry マスターキーはプロキシ内部に隔離します）。
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "foundry-proxy/gpt-5",
+  "provider": {
+    "foundry-proxy": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Foundry LLM Proxy",
+      "options": {
+        "baseURL": "https://llm-proxy.internal.example.co.jp:8443/v1",
+        "apiKey": "{env:PROXY_PAT}"
+      },
+      "models": {
+        "gpt-5": {
+          "name": "GPT-5 (Foundry Proxy)",
+          "limit": { "context": 128000, "output": 16384 }
+        }
+      }
+    }
+  }
+}
+```
+
+- 社内 CA や検証用 CA の証明書を利用する場合は `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` に CA 証明書パスを指定してください。
+- OpenCode の標準 `build` エージェントはツール定義スキーマを含め 1 リクエスト約 25〜30 KB（7,000〜10,000 トークン規模）と自動タイトル生成リクエストを並列送信するため、Foundry デプロイメント側の **TPM クォータ** を十分に確保してください（クォータ超過時はプロキシが上流 `429` と `Retry-After` を透過し監査記録します）。
+
 ## デプロイ資材
 - `deploy/foundry-proxy.service`: `systemd` ハードニング済みユニットファイル
 - `deploy/Dockerfile`: `distroless/static-debian12:nonroot` マルチステージ Dockerfile

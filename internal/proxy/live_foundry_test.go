@@ -155,17 +155,32 @@ func TestLiveMicrosoftFoundryE2E(t *testing.T) {
 
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewServer(SecurityMiddleware(mux, false, al))
 	client := &http.Client{Timeout: 60 * time.Second}
 
-	// 1. /healthz and /readyz
+	// 1. /healthz, /readyz, and ASVS L2 security headers
 	for _, ep := range []string{"/healthz", "/readyz"} {
 		resp, err := client.Get(srv.URL + ep)
 		if err != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s failed: resp=%v err=%v", ep, resp, err)
 		}
+		assertASVSL2SecurityHeaders(t, resp.Header, false)
 		resp.Body.Close()
 	}
+
+	// 1b. GET /v1/models with PAT
+	modelsReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models", nil)
+	modelsReq.Header.Set("Authorization", "Bearer "+patToken)
+	modelsResp, err := client.Do(modelsReq)
+	if err != nil {
+		t.Fatalf("GET /v1/models error: %v", err)
+	}
+	modelsBody, _ := io.ReadAll(modelsResp.Body)
+	modelsResp.Body.Close()
+	if modelsResp.StatusCode != http.StatusOK || !strings.Contains(string(modelsBody), `"live-model"`) {
+		t.Fatalf("GET /v1/models HTTP %d: %s", modelsResp.StatusCode, string(modelsBody))
+	}
+	assertASVSL2SecurityHeaders(t, modelsResp.Header, false)
 
 	// 2. Non-streaming /v1/chat/completions
 	chatReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{
@@ -181,11 +196,14 @@ func TestLiveMicrosoftFoundryE2E(t *testing.T) {
 	}
 	chatBody, _ := io.ReadAll(chatResp.Body)
 	chatResp.Body.Close()
+	if chatResp.StatusCode == http.StatusTooManyRequests {
+		t.Fatalf("chat completions HTTP 429 (deployment TPM quota exceeded — increase Foundry deployment TPM quota): %s", string(chatBody))
+	}
 	if chatResp.StatusCode != http.StatusOK {
 		t.Fatalf("chat completions HTTP %d: %s", chatResp.StatusCode, string(chatBody))
 	}
 
-	// 3. Streaming SSE /v1/chat/completions
+	// 3. Streaming SSE /v1/chat/completions (including OpenCode tracing headers)
 	sseReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{
 		"model": "live-model",
 		"stream": true,
@@ -194,15 +212,24 @@ func TestLiveMicrosoftFoundryE2E(t *testing.T) {
 	}`))
 	sseReq.Header.Set("Authorization", "Bearer "+patToken)
 	sseReq.Header.Set("Content-Type", "application/json")
+	sseReq.Header.Set("X-Opencode-Client", "live-e2e")
+	sseReq.Header.Set("X-Opencode-Session", "live-ses-1")
+	sseReq.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 	sseResp, err := client.Do(sseReq)
 	if err != nil {
 		t.Fatalf("SSE chat completions error: %v", err)
+	}
+	if sseResp.StatusCode == http.StatusTooManyRequests {
+		b, _ := io.ReadAll(sseResp.Body)
+		sseResp.Body.Close()
+		t.Fatalf("SSE chat completions HTTP 429 (deployment TPM quota exceeded): %s", string(b))
 	}
 	if sseResp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(sseResp.Body)
 		sseResp.Body.Close()
 		t.Fatalf("SSE chat completions HTTP %d: %s", sseResp.StatusCode, string(b))
 	}
+	assertASVSL2SecurityHeaders(t, sseResp.Header, false)
 	var sseLines int
 	sc := bufio.NewScanner(sseResp.Body)
 	for sc.Scan() {
@@ -253,7 +280,13 @@ func TestLiveMicrosoftFoundryE2E(t *testing.T) {
 		t.Fatal("CRITICAL: secret leaked into Layer 1 logs")
 	}
 
+	if spoolInfo, err := os.Stat(spoolDir); err != nil || spoolInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected spool dir perm 0700, got info=%v err=%v", spoolInfo, err)
+	}
+
 	var okCount int
+	var sawOpenCodeHeaderInL2 bool
+	var sawSSEReassembled bool
 	for _, line := range strings.Split(strings.TrimSpace(rawLogs), "\n") {
 		var rec map[string]any
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
@@ -274,7 +307,11 @@ func TestLiveMicrosoftFoundryE2E(t *testing.T) {
 
 		relFile, _ := rec["payload_file"].(string)
 		wantSHA, _ := rec["payload_sha256"].(string)
-		gzBytes, err := os.ReadFile(filepath.Join(spoolDir, filepath.FromSlash(relFile)))
+		fullPath := filepath.Join(spoolDir, filepath.FromSlash(relFile))
+		if pInfo, err := os.Stat(fullPath); err != nil || pInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected payload perm 0600 on %s, got info=%v err=%v", relFile, pInfo, err)
+		}
+		gzBytes, err := os.ReadFile(fullPath)
 		if err != nil {
 			t.Fatalf("read spool file: %v", err)
 		}
@@ -291,9 +328,29 @@ func TestLiveMicrosoftFoundryE2E(t *testing.T) {
 		if (secretKey != "" && strings.Contains(string(plain), secretKey)) || strings.Contains(string(plain), patToken) {
 			t.Fatalf("CRITICAL: secret leaked into Layer 2 payload %s", relFile)
 		}
+
+		var payload audit.PayloadRecord
+		if err := json.Unmarshal(plain, &payload); err != nil {
+			t.Fatalf("unmarshal live payload %s: %v", relFile, err)
+		}
+		for k := range payload.RequestHeaders {
+			switch strings.ToLower(k) {
+			case "authorization", "api-key", "cookie":
+				t.Fatalf("sensitive header %q leaked into Layer 2 payload %s", k, relFile)
+			}
+		}
+		if vals := payload.RequestHeaders["X-Opencode-Client"]; len(vals) == 1 && vals[0] == "live-e2e" {
+			sawOpenCodeHeaderInL2 = true
+			if text, chunks, err := reassembleChatSSEContent(payload.ResponseBody); err == nil && chunks > 0 && strings.TrimSpace(text) != "" {
+				sawSSEReassembled = true
+			}
+		}
 	}
 
 	if okCount != expected200 {
 		t.Fatalf("expected %d audited HTTP 200 records, got %d\nlogs:\n%s", expected200, okCount, rawLogs)
+	}
+	if !sawOpenCodeHeaderInL2 || !sawSSEReassembled {
+		t.Fatalf("expected OpenCode header and SSE chunk reassembly in Layer 2 (header=%v sse=%v)", sawOpenCodeHeaderInL2, sawSSEReassembled)
 	}
 }
