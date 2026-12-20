@@ -33,6 +33,62 @@ func TestStaticAPIKeyProvider(t *testing.T) {
 	}
 }
 
+func TestStaticAPIKeyProviderPerTargetAndReload(t *testing.T) {
+	t.Setenv("TEST_DEFAULT_KEY", "default-key-v1")
+	t.Setenv("TEST_EASTUS2_KEY", "eastus2-key-v1")
+
+	p, err := NewStaticAPIKeyProvider("TEST_DEFAULT_KEY")
+	if err != nil {
+		t.Fatalf("NewStaticAPIKeyProvider: %v", err)
+	}
+	if err := p.Reload([]string{"TEST_DEFAULT_KEY", "TEST_EASTUS2_KEY"}); err != nil {
+		t.Fatalf("initial Reload: %v", err)
+	}
+
+	req1, _ := http.NewRequest(http.MethodPost, "https://primary.openai.azure.com/openai/v1/chat/completions", nil)
+	if err := p.ApplyAuthForTarget(context.Background(), req1, "", ""); err != nil {
+		t.Fatalf("ApplyAuthForTarget default: %v", err)
+	}
+	if got := req1.Header.Get("api-key"); got != "default-key-v1" {
+		t.Fatalf("expected default-key-v1, got %q", got)
+	}
+
+	req2, _ := http.NewRequest(http.MethodPost, "https://eastus2.openai.azure.com/openai/v1/chat/completions", nil)
+	if err := p.ApplyAuthForTarget(context.Background(), req2, "", "TEST_EASTUS2_KEY"); err != nil {
+		t.Fatalf("ApplyAuthForTarget eastus2: %v", err)
+	}
+	if got := req2.Header.Get("api-key"); got != "eastus2-key-v1" {
+		t.Fatalf("expected eastus2-key-v1, got %q", got)
+	}
+
+	// Rotate both keys and reload.
+	t.Setenv("TEST_DEFAULT_KEY", "default-key-v2")
+	t.Setenv("TEST_EASTUS2_KEY", "eastus2-key-v2")
+	if err := p.Reload([]string{"TEST_DEFAULT_KEY", "TEST_EASTUS2_KEY"}); err != nil {
+		t.Fatalf("Reload v2: %v", err)
+	}
+
+	req3, _ := http.NewRequest(http.MethodPost, "https://eastus2.openai.azure.com/openai/v1/chat/completions", nil)
+	if err := p.ApplyAuthForTarget(context.Background(), req3, "", "TEST_EASTUS2_KEY"); err != nil {
+		t.Fatalf("ApplyAuthForTarget v2: %v", err)
+	}
+	if got := req3.Header.Get("api-key"); got != "eastus2-key-v2" {
+		t.Fatalf("expected eastus2-key-v2 after reload, got %q", got)
+	}
+
+	// Failed reload (missing secret) must preserve existing keys.
+	if err := p.Reload([]string{"TEST_DEFAULT_KEY", "TEST_MISSING_SECRET_XYZ"}); err == nil {
+		t.Fatal("expected Reload error for missing secret")
+	}
+	req4, _ := http.NewRequest(http.MethodPost, "https://eastus2.openai.azure.com/openai/v1/chat/completions", nil)
+	if err := p.ApplyAuthForTarget(context.Background(), req4, "", "TEST_EASTUS2_KEY"); err != nil {
+		t.Fatalf("ApplyAuthForTarget after failed reload: %v", err)
+	}
+	if got := req4.Header.Get("api-key"); got != "eastus2-key-v2" {
+		t.Fatalf("expected previous key eastus2-key-v2 preserved, got %q", got)
+	}
+}
+
 func TestManagedIdentityProviderIMDS(t *testing.T) {
 	var calls atomic.Int32
 	var currentTimeMu sync.Mutex

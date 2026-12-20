@@ -165,6 +165,14 @@ func runServe(args []string, stdout io.Writer) error {
 		_ = auditLogger.Shutdown(context.Background())
 		return fmt.Errorf("init foundry auth: %w", err)
 	}
+	if cfg.Foundry.Auth.Mode == config.FoundryAuthModeAPIKey {
+		if keyReloader, ok := foundryAuth.(foundry.KeyReloader); ok {
+			if err := keyReloader.Reload(cfg.AllAPIKeyEnvs()); err != nil {
+				_ = auditLogger.Shutdown(context.Background())
+				return fmt.Errorf("preload foundry API keys: %w", err)
+			}
+		}
+	}
 
 	budgetTracker, err := budget.Open(cfg.Budget.StorePath)
 	if err != nil {
@@ -294,7 +302,7 @@ func runServe(args []string, stdout io.Writer) error {
 		for {
 			select {
 			case <-sighupCh:
-				reloadAll(*configPath, cfgHolder, certReloader, auditLogger)
+				reloadAll(*configPath, cfgHolder, certReloader, foundryAuth, auditLogger)
 			case <-stopReload:
 				return
 			}
@@ -345,13 +353,24 @@ func runServe(args []string, stdout io.Writer) error {
 	return serveErr
 }
 
-func reloadAll(configPath string, holder *config.Holder, certReloader *tlsutil.CertReloader, auditLogger *audit.Logger) {
+func reloadAll(configPath string, holder *config.Holder, certReloader *tlsutil.CertReloader, foundryAuth foundry.AuthProvider, auditLogger *audit.Logger) {
 	newCfg, err := config.Load(configPath)
 	if err != nil {
 		auditLogger.LogControl(slog.LevelError, "config_reload", "system", "", "failed", err.Error())
 	} else {
 		holder.Store(newCfg)
 		auditLogger.LogControl(slog.LevelInfo, "config_reload", "system", "", "success", fmt.Sprintf("users=%d models=%d", len(newCfg.Users), len(newCfg.Foundry.ModelMappings)))
+	}
+
+	if activeCfg := holder.Get(); activeCfg != nil && activeCfg.Foundry.Auth.Mode == config.FoundryAuthModeAPIKey {
+		if keyReloader, ok := foundryAuth.(foundry.KeyReloader); ok {
+			envs := activeCfg.AllAPIKeyEnvs()
+			if err := keyReloader.Reload(envs); err != nil {
+				auditLogger.LogControl(slog.LevelError, "foundry_auth_reload", "system", "", "failed", err.Error())
+			} else {
+				auditLogger.LogControl(slog.LevelInfo, "foundry_auth_reload", "system", "", "success", fmt.Sprintf("keys=%d", len(envs)))
+			}
+		}
 	}
 
 	if certReloader != nil {

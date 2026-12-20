@@ -30,6 +30,19 @@ type AuthProvider interface {
 	CheckReady(ctx context.Context) error
 }
 
+// TargetAuthProvider is an optional extension of AuthProvider supporting per-target
+// API key overrides (for multi-region / multi-resource Azure Foundry deployments in api_key mode).
+type TargetAuthProvider interface {
+	AuthProvider
+	ApplyAuthForTarget(ctx context.Context, req *http.Request, resourceOverride, apiKeyEnvOverride string) error
+}
+
+// KeyReloader is an optional interface implemented by secret-backed AuthProviders
+// to support zero-downtime key rotation on SIGHUP.
+type KeyReloader interface {
+	Reload(envNames []string) error
+}
+
 // NewAuthProvider creates the configured Foundry AuthProvider (api_key or managed_identity).
 func NewAuthProvider(cfg config.FoundryAuthConfig) (AuthProvider, error) {
 	switch cfg.Mode {
@@ -42,34 +55,104 @@ func NewAuthProvider(cfg config.FoundryAuthConfig) (AuthProvider, error) {
 	}
 }
 
-// StaticAPIKeyProvider reads the Foundry API key from an environment variable.
+// StaticAPIKeyProvider reads Foundry API keys from systemd CREDENTIALS_DIRECTORY or environment variables,
+// supporting per-target api_key_env overrides and zero-downtime SIGHUP key reload.
 type StaticAPIKeyProvider struct {
-	envName string
-	apiKey  string
+	defaultEnv string
+
+	mu   sync.RWMutex
+	keys map[string]string
 }
 
-// NewStaticAPIKeyProvider loads the API key from systemd CREDENTIALS_DIRECTORY or envName at startup.
+// NewStaticAPIKeyProvider loads the default API key from systemd CREDENTIALS_DIRECTORY or envName at startup.
 func NewStaticAPIKeyProvider(envName string) (*StaticAPIKeyProvider, error) {
+	envName = strings.TrimSpace(envName)
 	val, err := config.LoadSecret(envName)
 	if err != nil {
 		return nil, fmt.Errorf("foundry API key (%s): %w", envName, err)
 	}
 	return &StaticAPIKeyProvider{
-		envName: envName,
-		apiKey:  val,
+		defaultEnv: envName,
+		keys: map[string]string{
+			envName: val,
+		},
 	}, nil
 }
 
-// ApplyAuth attaches the Foundry api-key header and strips any Authorization header.
-func (p *StaticAPIKeyProvider) ApplyAuth(_ context.Context, req *http.Request, _ string) error {
-	req.Header.Del("Authorization")
-	req.Header.Set("api-key", p.apiKey)
+// Reload reloads the default API key and all specified per-target envNames from CREDENTIALS_DIRECTORY / env.
+// If any secret fails to load, previously cached keys remain active without interruption.
+func (p *StaticAPIKeyProvider) Reload(envNames []string) error {
+	targets := make(map[string]struct{}, len(envNames)+1)
+	if p.defaultEnv != "" {
+		targets[p.defaultEnv] = struct{}{}
+	}
+	for _, name := range envNames {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			targets[trimmed] = struct{}{}
+		}
+	}
+
+	next := make(map[string]string, len(targets))
+	for envName := range targets {
+		val, err := config.LoadSecret(envName)
+		if err != nil {
+			return fmt.Errorf("reload foundry API key (%s): %w", envName, err)
+		}
+		next[envName] = val
+	}
+
+	p.mu.Lock()
+	p.keys = next
+	p.mu.Unlock()
 	return nil
 }
 
-// CheckReady verifies the static key is loaded.
+// ApplyAuth attaches the default Foundry api-key header and strips any Authorization header.
+func (p *StaticAPIKeyProvider) ApplyAuth(ctx context.Context, req *http.Request, resourceOverride string) error {
+	return p.ApplyAuthForTarget(ctx, req, resourceOverride, "")
+}
+
+// ApplyAuthForTarget attaches the Foundry api-key header for apiKeyEnvOverride (falling back to defaultEnv)
+// and strips any Authorization header.
+func (p *StaticAPIKeyProvider) ApplyAuthForTarget(_ context.Context, req *http.Request, _, apiKeyEnvOverride string) error {
+	envName := strings.TrimSpace(apiKeyEnvOverride)
+	if envName == "" {
+		envName = p.defaultEnv
+	}
+
+	key, err := p.resolveKey(envName)
+	if err != nil {
+		return err
+	}
+	req.Header.Del("Authorization")
+	req.Header.Set("api-key", key)
+	return nil
+}
+
+func (p *StaticAPIKeyProvider) resolveKey(envName string) (string, error) {
+	p.mu.RLock()
+	val, ok := p.keys[envName]
+	p.mu.RUnlock()
+	if ok && val != "" {
+		return val, nil
+	}
+
+	loaded, err := config.LoadSecret(envName)
+	if err != nil {
+		return "", fmt.Errorf("foundry API key (%s): %w", envName, err)
+	}
+	p.mu.Lock()
+	p.keys[envName] = loaded
+	p.mu.Unlock()
+	return loaded, nil
+}
+
+// CheckReady verifies the default static key is loaded.
 func (p *StaticAPIKeyProvider) CheckReady(_ context.Context) error {
-	if p.apiKey == "" {
+	p.mu.RLock()
+	val := p.keys[p.defaultEnv]
+	p.mu.RUnlock()
+	if val == "" {
 		return errors.New("foundry static api key not loaded")
 	}
 	return nil

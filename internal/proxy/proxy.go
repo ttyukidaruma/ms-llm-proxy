@@ -617,7 +617,13 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		outReq.Header.Set("Content-Length", strconv.Itoa(len(transformedBody)))
 		outReq.Header.Set("X-Request-Id", reqID)
 
-		if err := h.foundryAuth.ApplyAuth(proxyCtx, outReq, route.ManagedIdentityResource); err != nil {
+		var authErr error
+		if targetAuth, ok := h.foundryAuth.(foundry.TargetAuthProvider); ok {
+			authErr = targetAuth.ApplyAuthForTarget(proxyCtx, outReq, route.ManagedIdentityResource, route.APIKeyEnv)
+		} else {
+			authErr = h.foundryAuth.ApplyAuth(proxyCtx, outReq, route.ManagedIdentityResource)
+		}
+		if authErr != nil {
 			if attempt+1 < maxAttempts {
 				continue
 			}

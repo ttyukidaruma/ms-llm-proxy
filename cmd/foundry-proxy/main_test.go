@@ -11,6 +11,7 @@ import (
 
 	"ms-llm-proxy/internal/audit"
 	"ms-llm-proxy/internal/config"
+	"ms-llm-proxy/internal/foundry"
 )
 
 func TestKeygenCLI(t *testing.T) {
@@ -58,7 +59,7 @@ func TestReloadAllKeepsPreviousConfigOnFailure(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(`{"invalid": true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reloadAll(cfgPath, holder, nil, al)
+	reloadAll(cfgPath, holder, nil, nil, al)
 	if r, ok := holder.Get().ResolveModel("gpt-5"); !ok || r.Deployment != "d1" {
 		t.Fatalf("expected old config to remain active after invalid reload, got %+v", r)
 	}
@@ -78,9 +79,59 @@ func TestReloadAllKeepsPreviousConfigOnFailure(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(valid2), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reloadAll(cfgPath, holder, nil, al)
+	reloadAll(cfgPath, holder, nil, nil, al)
 	if r, ok := holder.Get().ResolveModel("gpt-5"); !ok || r.Deployment != "d2" {
 		t.Fatalf("expected new deployment d2 after reload, got %+v", r)
+	}
+}
+
+func TestReloadAllRotatesFoundryAPIKey(t *testing.T) {
+	dir := t.TempDir()
+	credDir := filepath.Join(dir, "creds")
+	if err := os.MkdirAll(credDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(credDir, "test_reload_foundry_key")
+	if err := os.WriteFile(keyFile, []byte("key-v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+
+	cfgPath := filepath.Join(dir, "config.json")
+	cfgJSON := `{
+		"foundry": {
+			"default_endpoint": "https://example.openai.azure.com",
+			"auth": {"mode": "api_key", "api_key_env": "TEST_RELOAD_FOUNDRY_KEY"},
+			"model_mappings": {"gpt-5": {"deployment": "d1"}}
+		},
+		"audit": {"enable_payload_capture": false}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := config.NewHolder(cfg)
+	authProv, err := foundry.NewStaticAPIKeyProvider("TEST_RELOAD_FOUNDRY_KEY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	al, err := audit.New(cfg.Audit, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer al.Shutdown(context.Background())
+
+	// Rotate credential file and reload.
+	if err := os.WriteFile(keyFile, []byte("key-v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloadAll(cfgPath, holder, nil, authProv, al)
+	if !strings.Contains(logBuf.String(), `"action":"foundry_auth_reload"`) || !strings.Contains(logBuf.String(), `"result":"success"`) {
+		t.Fatalf("expected successful foundry_auth_reload log, got:\n%s", logBuf.String())
 	}
 }
 
