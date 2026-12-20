@@ -986,7 +986,17 @@ func TestProxyConcurrencyLimit429AndSSEClientAbort(t *testing.T) {
 	if err != nil || resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 concurrency limit on #2, got resp=%v err=%v", resp2, err)
 	}
+	resp2Body, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
+	if resp2.Header.Get("Retry-After") != "1" {
+		t.Fatalf("expected Retry-After=1 on concurrency 429, got %q", resp2.Header.Get("Retry-After"))
+	}
+	if !strings.HasPrefix(resp2.Header.Get("X-Request-Id"), "req_") {
+		t.Fatalf("expected X-Request-Id on concurrency 429, got %q", resp2.Header.Get("X-Request-Id"))
+	}
+	if !strings.Contains(string(resp2Body), "Concurrent request limit exceeded") {
+		t.Fatalf("expected concurrency-specific error message, got: %s", string(resp2Body))
+	}
 
 	// 3. Client aborts SSE #1 mid-stream.
 	cancel1()
@@ -1308,9 +1318,19 @@ func TestASVSL2ProxyControlsAndSecurityMiddleware(t *testing.T) {
 	m2, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models", nil)
 	m2.Header.Set("Authorization", "Bearer "+tok)
 	mr2, _ := client.Do(m2)
+	mr2Body, _ := io.ReadAll(mr2.Body)
 	mr2.Body.Close()
 	if mr2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on /v1/models RPM exhaustion, got %d", mr2.StatusCode)
+	}
+	if mr2.Header.Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on RPM 429 response")
+	}
+	if !strings.HasPrefix(mr2.Header.Get("X-Request-Id"), "req_") {
+		t.Fatalf("expected X-Request-Id header on 429 response, got %q", mr2.Header.Get("X-Request-Id"))
+	}
+	if !strings.Contains(string(mr2Body), "requests per minute") {
+		t.Fatalf("expected RPM-specific 429 error message, got: %s", string(mr2Body))
 	}
 
 	// 5. Pre-auth IP brute-force protection (V6.3.1): AuthFailureRPM=2 -> 2x 401, then 3rd returns 429.
@@ -1326,6 +1346,9 @@ func TestASVSL2ProxyControlsAndSecurityMiddleware(t *testing.T) {
 		if r.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("attempt %d: expected 401, got %d", i+1, r.StatusCode)
 		}
+		if !strings.HasPrefix(r.Header.Get("X-Request-Id"), "req_") {
+			t.Fatalf("expected X-Request-Id on 401 response, got %q", r.Header.Get("X-Request-Id"))
+		}
 	}
 	blocked, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
 	blocked.Header.Set("Authorization", "Bearer fpk_k_bad_secret")
@@ -1337,6 +1360,12 @@ func TestASVSL2ProxyControlsAndSecurityMiddleware(t *testing.T) {
 	rb.Body.Close()
 	if rb.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after repeated auth failures, got %d", rb.StatusCode)
+	}
+	if rb.Header.Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on auth failure 429 response")
+	}
+	if !strings.HasPrefix(rb.Header.Get("X-Request-Id"), "req_") {
+		t.Fatalf("expected X-Request-Id header on auth failure 429 response, got %q", rb.Header.Get("X-Request-Id"))
 	}
 
 	logMu.Lock()

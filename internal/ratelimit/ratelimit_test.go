@@ -60,5 +60,32 @@ func TestIPRateLimiter(t *testing.T) {
 	if !lim.Allow("10.0.0.6:1111", 2) {
 		t.Fatal("different IP should remain unaffected")
 	}
+	if sec := lim.RetryAfterSeconds("10.0.0.5:9999", 2); sec < 1 {
+		t.Fatalf("expected RetryAfterSeconds >= 1 for limited IP, got %d", sec)
+	}
+}
+
+func TestRetryAfterSeconds(t *testing.T) {
+	lim := New()
+	// RPM=2 -> 1 token every 30s; exhausting burst should yield Retry-After > 1s.
+	r1, err := lim.Acquire("charlie", 2, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1()
+	r2, err := lim.Acquire("charlie", 2, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2()
+	if _, err := lim.Acquire("charlie", 2, 5); err != ErrRPMLimitExceeded {
+		t.Fatalf("expected ErrRPMLimitExceeded, got %v", err)
+	}
+	if sec := lim.RetryAfterSeconds("charlie", ErrRPMLimitExceeded); sec < 20 || sec > 31 {
+		t.Fatalf("expected Retry-After around 30s for RPM=2, got %d", sec)
+	}
+	if sec := lim.RetryAfterSeconds("charlie", ErrConcurrencyLimitExceeded); sec != 1 {
+		t.Fatalf("expected Retry-After=1 for concurrency limit, got %d", sec)
+	}
 }
 
