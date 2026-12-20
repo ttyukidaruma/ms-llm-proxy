@@ -178,10 +178,10 @@ func (c *Config) ApplyDefaults() {
 		c.Server.TLS.MinVersion = "1.3"
 	}
 	if c.Server.MaxRequestBytes <= 0 {
-		c.Server.MaxRequestBytes = 10 * 1024 * 1024 // 10MB
+		c.Server.MaxRequestBytes = 32 * 1024 * 1024 // 32MB
 	}
 	if c.Server.MaxResponseCaptureBytes <= 0 {
-		c.Server.MaxResponseCaptureBytes = 20 * 1024 * 1024 // 20MB
+		c.Server.MaxResponseCaptureBytes = 64 * 1024 * 1024 // 64MB
 	}
 	if c.Server.ReadHeaderTimeoutSec <= 0 {
 		c.Server.ReadHeaderTimeoutSec = 10
@@ -190,13 +190,13 @@ func (c *Config) ApplyDefaults() {
 		c.Server.IdleTimeoutSec = 120
 	}
 	if c.Server.UpstreamResponseHeaderTimeoutSec <= 0 {
-		c.Server.UpstreamResponseHeaderTimeoutSec = 60
+		c.Server.UpstreamResponseHeaderTimeoutSec = 300
 	}
 	if c.Server.StreamIdleTimeoutSec <= 0 {
-		c.Server.StreamIdleTimeoutSec = 120
+		c.Server.StreamIdleTimeoutSec = 300
 	}
 	if c.Server.AuthFailureRPM <= 0 {
-		c.Server.AuthFailureRPM = 30
+		c.Server.AuthFailureRPM = 60
 	}
 
 	if c.Foundry.DefaultAPIStyle == "" {
@@ -226,19 +226,19 @@ func (c *Config) ApplyDefaults() {
 	}
 
 	if c.OIDC.SessionIdleTimeoutMin <= 0 {
-		c.OIDC.SessionIdleTimeoutMin = 30
+		c.OIDC.SessionIdleTimeoutMin = 60 // NIST SP 800-63B-4 AAL2 upper bound (ASVS v5.0 V7.1.1/V7.3.1)
 	}
 	if c.OIDC.SessionMaxLifetimeMin <= 0 {
-		c.OIDC.SessionMaxLifetimeMin = 480
+		c.OIDC.SessionMaxLifetimeMin = 1440 // 24h: NIST SP 800-63B-4 AAL2 upper bound (ASVS v5.0 V7.1.1/V7.3.2)
 	}
 	if c.OIDC.PATMaxTTLDays <= 0 {
-		c.OIDC.PATMaxTTLDays = 90
+		c.OIDC.PATMaxTTLDays = 365
 	}
 	if c.OIDC.DefaultRPMLimit <= 0 {
-		c.OIDC.DefaultRPMLimit = 60
+		c.OIDC.DefaultRPMLimit = 180
 	}
 	if c.OIDC.DefaultMaxConcurrentRequests <= 0 {
-		c.OIDC.DefaultMaxConcurrentRequests = 4
+		c.OIDC.DefaultMaxConcurrentRequests = 16
 	}
 }
 
@@ -331,6 +331,10 @@ func (c *Config) Validate() error {
 	}
 	if c.Audit.EnablePayloadCapture && strings.TrimSpace(c.Audit.PayloadSpoolDir) == "" {
 		errs = append(errs, errors.New("audit.payload_spool_dir is required when audit.enable_payload_capture is true"))
+	}
+
+	if c.OIDC.SessionIdleTimeoutMin > c.OIDC.SessionMaxLifetimeMin {
+		errs = append(errs, fmt.Errorf("oidc.session_idle_timeout_min (%d) must be <= oidc.session_max_lifetime_min (%d)", c.OIDC.SessionIdleTimeoutMin, c.OIDC.SessionMaxLifetimeMin))
 	}
 
 	if c.OIDC.Enabled {
