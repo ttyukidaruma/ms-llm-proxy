@@ -296,6 +296,7 @@ func (r *Router) partitionAndOrder(
 
 	switch strategy {
 	case config.RoutingStrategyRoundRobin:
+		//nolint:gosec // G115: modulo by len(healthy) (positive int) is guaranteed to fit in int
 		start := int(r.nextSeq(model) % uint64(len(healthy)))
 		healthy = rotateSlice(healthy, start)
 
@@ -305,6 +306,7 @@ func (r *Router) partitionAndOrder(
 	case config.RoutingStrategyLeastBusy:
 		seq := r.nextSeq(model)
 		// Rotate first to tie-break fairly when inflight counts are equal.
+		//nolint:gosec // G115: modulo by len(healthy) (positive int) is guaranteed to fit in int
 		healthy = rotateSlice(healthy, int(seq%uint64(len(healthy))))
 		slices.SortStableFunc(healthy, func(a, b config.ResolvedModelRoute) int {
 			ia, ib := inflightMap[a.TargetID], inflightMap[b.TargetID]
@@ -383,6 +385,7 @@ func orderByWeight(in []config.ResolvedModelRoute, seq uint64) []config.Resolved
 	if totalWeight <= 0 {
 		return in
 	}
+	//nolint:gosec // G115: modulo by totalWeight (positive int) is guaranteed to fit in int
 	slot := int(seq % uint64(totalWeight))
 	chosen := 0
 	acc := 0

@@ -158,11 +158,11 @@ func New(ctx context.Context, cfgHolder *config.Holder, store *patstore.Store, a
 	}
 
 	return &Handler{
-		cfgHolder:         cfgHolder,
-		store:             store,
-		budgetTracker:     budgetTracker,
-		auditLogger:       auditLogger,
-		verifier:          provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
+		cfgHolder:     cfgHolder,
+		store:         store,
+		budgetTracker: budgetTracker,
+		auditLogger:   auditLogger,
+		verifier:      provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
 		oauth2Cfg: oauth2.Config{
 			ClientID:     cfg.ClientID,
 			ClientSecret: clientSecret,
@@ -229,6 +229,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	h.recordPendingState(state, expiresAt)
 
 	// Path must be "/" to satisfy __Host- cookie prefix rules over HTTPS.
+	//nolint:gosec // G124: Secure is controlled by h.secureCookies (true on HTTPS; false only in HTTP tests)
 	http.SetCookie(w, &http.Cookie{
 		Name:     h.loginCookieName,
 		Value:    cookieVal,
@@ -384,6 +385,7 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	//nolint:gosec // G124: Secure is controlled by h.secureCookies (true on HTTPS; false only in HTTP tests)
 	http.SetCookie(w, &http.Cookie{
 		Name:     h.sessionCookieName,
 		Value:    sessCookieVal,
@@ -678,6 +680,7 @@ func (h *Handler) consumePendingState(state string, now time.Time) bool {
 }
 
 func (h *Handler) clearCookie(w http.ResponseWriter, name string) {
+	//nolint:gosec // G124: Secure is controlled by h.secureCookies (true on HTTPS; false only in HTTP tests)
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    "",

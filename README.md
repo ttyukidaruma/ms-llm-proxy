@@ -33,6 +33,11 @@ CGO_ENABLED=1 go test -race -v ./...
 govulncheck ./...
 ```
 
+### GitHub Actions 自動検証
+- **CI (`.github/workflows/ci.yml`)**: `main` 向け Pull Request・`main` への push・手動実行時に、`go mod verify` / `go mod tidy -diff`、`gofmt`、`go vet`、`golangci-lint`（`.golangci.yml`）、`go test -race`、ビルドおよび `live` タグのコンパイル検証を自動実行します。
+- **Security Scan (`.github/workflows/security.yml`)**: 毎日 06:00 JST（UTC 21:00）の定期実行、依存ファイル変更 PR、および手動実行時に `govulncheck ./...` と `gosec` 静的セキュリティスキャンを実行します。
+- **Dependabot (`.github/dependabot.yml`)**: Go モジュール・GitHub Actions・Dockerfile の依存アップデートを週次で確認します。
+
 ### 実 Microsoft Foundry 環境に対する E2E スモークテスト
 `live` ビルドタグを付けることで、実環境の Microsoft Foundry エンドポイントに対して `/healthz`・`/readyz`・非ストリーミング／SSE `/v1/chat/completions`・SSE `/v1/responses`・トークン抽出・2層監査ログ突合を一括検証できます。
 

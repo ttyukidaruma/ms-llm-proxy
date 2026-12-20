@@ -129,4 +129,3 @@ func TestTPMLimitAndRefill(t *testing.T) {
 		t.Fatalf("expected >= 9 remaining tokens after refill, got %+v", okQ)
 	}
 }
-
