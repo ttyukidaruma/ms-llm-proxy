@@ -130,6 +130,7 @@
     "session_max_lifetime_min": 1440,
     "pat_store_path": "/var/lib/foundry-proxy/pats.json",
     "pat_max_ttl_days": 365,
+    "max_pats_per_user": 20,
     "default_rpm_limit": 180,
     "default_tpm_limit": 200000,
     "default_max_concurrent_requests": 16,

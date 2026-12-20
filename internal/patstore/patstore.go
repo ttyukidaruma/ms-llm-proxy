@@ -125,6 +125,58 @@ func (s *Store) Revoke(userID, keyID string, now time.Time) (bool, error) {
 	return true, nil
 }
 
+// RevokeAllByUser atomically revokes all active (non-revoked, non-expired) PATs owned by userID.
+// Returns the number of newly revoked PATs.
+func (s *Store) RevokeAllByUser(userID string, now time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ts := now.UTC()
+	prevs := make(map[string]Record)
+	for keyID, rec := range s.byKeyID {
+		if rec.UserID != userID || rec.Revoked {
+			continue
+		}
+		if !rec.ExpiresAt.IsZero() && !ts.Before(rec.ExpiresAt) {
+			continue
+		}
+		prevs[keyID] = rec
+		rec.Revoked = true
+		t := ts
+		rec.RevokedAt = &t
+		s.byKeyID[keyID] = rec
+	}
+	if len(prevs) == 0 {
+		return 0, nil
+	}
+	if err := s.saveLocked(); err != nil {
+		for keyID, prev := range prevs {
+			s.byKeyID[keyID] = prev
+		}
+		return 0, err
+	}
+	return len(prevs), nil
+}
+
+// CountActiveByUser returns the number of non-revoked, non-expired PATs owned by userID at time now.
+func (s *Store) CountActiveByUser(userID string, now time.Time) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	ts := now.UTC()
+	count := 0
+	for _, rec := range s.byKeyID {
+		if rec.UserID != userID || rec.Revoked {
+			continue
+		}
+		if !rec.ExpiresAt.IsZero() && !ts.Before(rec.ExpiresAt) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
 // LookupByKeyID returns the PAT record for keyID if present.
 func (s *Store) LookupByKeyID(keyID string) (Record, bool) {
 	s.mu.RLock()

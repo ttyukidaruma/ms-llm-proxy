@@ -42,6 +42,7 @@ const (
 	defaultAbsoluteTTL    = 24 * time.Hour
 	maxTrackedSessions    = 10000
 	maxPendingStates      = 10000
+	maxFormBodyBytes      = 64 * 1024
 )
 
 type loginState struct {
@@ -192,12 +193,14 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /ui/", h.handleUI)
 	mux.HandleFunc("POST /ui/pats", h.handleCreatePAT)
 	mux.HandleFunc("POST /ui/pats/revoke", h.handleRevokePAT)
+	mux.HandleFunc("POST /ui/pats/revoke-all", h.handleRevokeAllPATs)
 }
 
 func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	h.applyBaseSecurityHeaders(w)
 	if !h.allowAuthEndpoint(r) {
 		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "rate_limited", "remote="+r.RemoteAddr)
+		w.Header().Set("Retry-After", strconv.Itoa(h.authRetryAfterSeconds(r)))
 		http.Error(w, "too many login attempts", http.StatusTooManyRequests)
 		return
 	}
@@ -252,6 +255,7 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	h.applyBaseSecurityHeaders(w)
 	if !h.allowAuthEndpoint(r) {
 		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "rate_limited", "remote="+r.RemoteAddr)
+		w.Header().Set("Retry-After", strconv.Itoa(h.authRetryAfterSeconds(r)))
 		http.Error(w, "too many login attempts", http.StatusTooManyRequests)
 		return
 	}
@@ -407,8 +411,7 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		h.renderSessionExpired(w)
 		return
 	}
-	if !h.verifyOriginAndCSRF(r, sess) {
-		http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
+	if !h.verifyOriginAndCSRF(w, r, sess) {
 		return
 	}
 	// ASVS v5.0 V7.4.1: Invalidate session on the server side immediately so copied cookies cannot be reused.
@@ -435,12 +438,20 @@ func (h *Handler) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 		h.renderSessionExpired(w)
 		return
 	}
-	if !h.verifyOriginAndCSRF(r, sess) {
-		http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
+	if !h.verifyOriginAndCSRF(w, r, sess) {
 		return
 	}
 
 	cfg := h.cfgHolder.Get().OIDC
+	now := h.nowFn().UTC()
+	if maxPATs := cfg.EffectiveMaxPATsPerUser(); maxPATs > 0 {
+		if active := h.store.CountActiveByUser(sess.UserID, now); active >= maxPATs {
+			h.auditLogger.LogControl(slog.LevelWarn, "pat_issue_denied", sess.UserID, "", "max_pats_reached", fmt.Sprintf("active=%d max=%d", active, maxPATs))
+			http.Error(w, fmt.Sprintf("maximum number of active PATs (%d) reached; revoke an existing token first", maxPATs), http.StatusBadRequest)
+			return
+		}
+	}
+
 	ttlDays, err := strconv.Atoi(strings.TrimSpace(r.FormValue("ttl_days")))
 	if err != nil || ttlDays < 1 || ttlDays > cfg.PATMaxTTLDays {
 		http.Error(w, fmt.Sprintf("ttl_days must be between 1 and %d", cfg.PATMaxTTLDays), http.StatusBadRequest)
@@ -485,7 +496,6 @@ func (h *Handler) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := h.nowFn().UTC()
 	rec := patstore.Record{
 		KeyID:         keyID,
 		UserID:        sess.UserID,
@@ -516,8 +526,7 @@ func (h *Handler) handleRevokePAT(w http.ResponseWriter, r *http.Request) {
 		h.renderSessionExpired(w)
 		return
 	}
-	if !h.verifyOriginAndCSRF(r, sess) {
-		http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
+	if !h.verifyOriginAndCSRF(w, r, sess) {
 		return
 	}
 
@@ -540,6 +549,28 @@ func (h *Handler) handleRevokePAT(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.auditLogger.LogControl(slog.LevelInfo, "pat_revoked", sess.UserID, keyID, "success", "")
+	http.Redirect(w, r, "/ui/", http.StatusSeeOther)
+}
+
+func (h *Handler) handleRevokeAllPATs(w http.ResponseWriter, r *http.Request) {
+	h.applyBaseSecurityHeaders(w)
+	sess, ok := h.requireSession(w, r)
+	if !ok {
+		h.renderSessionExpired(w)
+		return
+	}
+	if !h.verifyOriginAndCSRF(w, r, sess) {
+		return
+	}
+
+	count, err := h.store.RevokeAllByUser(sess.UserID, h.nowFn().UTC())
+	if err != nil {
+		h.auditLogger.LogControl(slog.LevelError, "pat_revoked_all", sess.UserID, "", "failed", err.Error())
+		http.Error(w, "failed to revoke PATs", http.StatusInternalServerError)
+		return
+	}
+
+	h.auditLogger.LogControl(slog.LevelInfo, "pat_revoked_all", sess.UserID, "", "success", fmt.Sprintf("count=%d", count))
 	http.Redirect(w, r, "/ui/", http.StatusSeeOther)
 }
 
@@ -585,39 +616,59 @@ func (h *Handler) requireSession(w http.ResponseWriter, r *http.Request) (*serve
 	return &cp, true
 }
 
-func (h *Handler) verifyOriginAndCSRF(r *http.Request, sess *serverSession) bool {
+func (h *Handler) verifyOriginAndCSRF(w http.ResponseWriter, r *http.Request, sess *serverSession) bool {
 	// Defense-in-depth origin checks (ASVS v5.0 V3.5).
 	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
 		if sfs != "same-origin" && sfs != "none" {
 			h.auditLogger.LogControl(slog.LevelWarn, "csrf_rejected", sess.UserID, "", "sec_fetch_site_mismatch", "sec_fetch_site="+sanitizeLogToken(sfs))
+			http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
 			return false
 		}
 	}
 	if origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin"))); origin != "" && h.expectedOrigin != "" {
 		if origin != h.expectedOrigin {
 			h.auditLogger.LogControl(slog.LevelWarn, "csrf_rejected", sess.UserID, "", "origin_mismatch", "origin="+sanitizeLogToken(origin))
+			http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
 			return false
 		}
 	}
 
+	// Enforce a strict 64KB cap on UI form bodies (ASVS v5.0 V2.1 / V4.1).
+	r.Body = http.MaxBytesReader(w, r.Body, maxFormBodyBytes)
 	if err := r.ParseForm(); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			h.auditLogger.LogControl(slog.LevelWarn, "csrf_rejected", sess.UserID, "", "form_too_large", "")
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
 		h.auditLogger.LogControl(slog.LevelWarn, "csrf_rejected", sess.UserID, "", "form_parse_failed", "")
+		http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
 		return false
 	}
 	got := r.FormValue("csrf_token")
 	if len(got) == 0 || subtle.ConstantTimeCompare([]byte(got), []byte(sess.CSRFToken)) != 1 {
 		h.auditLogger.LogControl(slog.LevelWarn, "csrf_rejected", sess.UserID, "", "token_mismatch", "")
+		http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
 		return false
 	}
 	return true
 }
 
-func (h *Handler) allowAuthEndpoint(r *http.Request) bool {
+func (h *Handler) authEndpointRPM() int {
 	rpm := 60
 	if cfg := h.cfgHolder.Get(); cfg != nil && cfg.Server.AuthFailureRPM > 0 {
 		rpm = cfg.Server.AuthFailureRPM
 	}
-	return h.authIPLimiter.Allow(r.RemoteAddr, rpm)
+	return rpm
+}
+
+func (h *Handler) allowAuthEndpoint(r *http.Request) bool {
+	return h.authIPLimiter.Allow(r.RemoteAddr, h.authEndpointRPM())
+}
+
+func (h *Handler) authRetryAfterSeconds(r *http.Request) int {
+	return h.authIPLimiter.RetryAfterSeconds(r.RemoteAddr, h.authEndpointRPM())
 }
 
 func (h *Handler) sessionIdleTimeout() time.Duration {
@@ -644,6 +695,21 @@ func (h *Handler) putSession(sess *serverSession, now time.Time) {
 				delete(h.sessions, id)
 			}
 		}
+		// Fallback oldest-activity eviction to guarantee bounded memory under flood conditions.
+		for len(h.sessions) >= maxTrackedSessions {
+			var oldestID string
+			var oldestAt time.Time
+			for id, s := range h.sessions {
+				if oldestID == "" || s.LastActivityAt.Before(oldestAt) {
+					oldestID = id
+					oldestAt = s.LastActivityAt
+				}
+			}
+			if oldestID == "" {
+				break
+			}
+			delete(h.sessions, oldestID)
+		}
 	}
 	h.sessions[sess.SessionID] = sess
 }
@@ -663,6 +729,21 @@ func (h *Handler) recordPendingState(state string, expiresAt time.Time) {
 			if now.After(exp) {
 				delete(h.pendingStates, k)
 			}
+		}
+		// Fallback earliest-expiry eviction to guarantee bounded memory under /auth/login flood.
+		for len(h.pendingStates) >= maxPendingStates {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, exp := range h.pendingStates {
+				if oldestKey == "" || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(h.pendingStates, oldestKey)
 		}
 	}
 	h.pendingStates[state] = expiresAt
@@ -914,7 +995,15 @@ export OPENAI_API_KEY="{{.NewToken}}"</pre>
   {{end}}
   <button type="submit">Issue Token</button>
 </form>
-<h2>Your Tokens</h2>
+<div class="bar">
+  <h2>Your Tokens</h2>
+  {{if .HasActivePATs}}
+  <form method="POST" action="/ui/pats/revoke-all">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <button type="submit">Revoke All Active Tokens</button>
+  </form>
+  {{end}}
+</div>
 <table>
   <thead><tr><th>Key ID</th><th>Label</th><th>Models</th><th>Created (UTC)</th><th>Expires (UTC)</th><th>Status</th><th>Action</th></tr></thead>
   <tbody>
@@ -1022,6 +1111,7 @@ func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, ne
 
 	rawRecords := h.store.ListByUser(sess.UserID)
 	viewRecords := make([]patViewRecord, 0, len(rawRecords))
+	hasActivePATs := false
 	for _, rec := range rawRecords {
 		expired := !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt)
 		status := "Active"
@@ -1029,6 +1119,8 @@ func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, ne
 			status = "Revoked"
 		} else if expired {
 			status = "Expired"
+		} else {
+			hasActivePATs = true
 		}
 		viewRecords = append(viewRecords, patViewRecord{
 			Record:     rec,
@@ -1064,6 +1156,7 @@ func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, ne
 		NewToken         string
 		NewKeyID         string
 		Records          []patViewRecord
+		HasActivePATs    bool
 		ShowBudget       bool
 		ShowDaily        bool
 		Budget           budget.Snapshot
@@ -1090,6 +1183,7 @@ func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, ne
 		NewToken:         newToken,
 		NewKeyID:         newKeyID,
 		Records:          viewRecords,
+		HasActivePATs:    hasActivePATs,
 		ShowBudget:       showBudget,
 		ShowDaily:        showDaily,
 		Budget:           snap,
