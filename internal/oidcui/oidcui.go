@@ -396,7 +396,7 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	h.applyBaseSecurityHeaders(w)
 	sess, ok := h.requireSession(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		h.renderSessionExpired(w)
 		return
 	}
 	if !h.verifyOriginAndCSRF(r, sess) {
@@ -424,7 +424,7 @@ func (h *Handler) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 	h.applyBaseSecurityHeaders(w)
 	sess, ok := h.requireSession(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		h.renderSessionExpired(w)
 		return
 	}
 	if !h.verifyOriginAndCSRF(r, sess) {
@@ -477,7 +477,7 @@ func (h *Handler) handleRevokePAT(w http.ResponseWriter, r *http.Request) {
 	h.applyBaseSecurityHeaders(w)
 	sess, ok := h.requireSession(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		h.renderSessionExpired(w)
 		return
 	}
 	if !h.verifyOriginAndCSRF(r, sess) {
@@ -752,17 +752,50 @@ func sanitizeLogToken(s string) string {
 	return b.String()
 }
 
+type patViewRecord struct {
+	patstore.Record
+	Expired bool
+	Status  string
+}
+
+var sessionExpiredTemplate = template.Must(template.New("session_expired").Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Session Expired - Foundry LLM Proxy</title>
+<style nonce="{{.StyleNonce}}">
+body { font-family: system-ui, sans-serif; max-width: 600px; margin: 3rem auto; padding: 0 1rem; color: #1f2937; }
+.card { border: 1px solid #d1d5db; border-radius: 6px; padding: 1.5rem; background: #f9fafb; }
+a.btn { display: inline-block; margin-top: 1rem; padding: 0.5rem 1rem; background: #2563eb; color: #ffffff; text-decoration: none; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Session Expired</h1>
+  <p>Your session has expired or you are not signed in. Please sign in again to continue.</p>
+  <a class="btn" href="/auth/login">Sign in again</a>
+</div>
+</body>
+</html>
+`))
+
 var uiTemplate = template.Must(template.New("dashboard").Parse(`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <title>Foundry LLM Proxy - Personal Access Tokens</title>
 <style nonce="{{.StyleNonce}}">
-body { font-family: system-ui, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
+body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
 table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
 th, td { border: 1px solid #d1d5db; padding: 0.5rem; text-align: left; }
 .token-box { background: #fef3c7; border: 1px solid #f59e0b; padding: 1rem; margin: 1rem 0; word-break: break-all; }
-.bar { display: flex; justify-content: space-between; align-items: center; }
+.snippet { background: #f3f4f6; border: 1px solid #d1d5db; padding: 0.75rem; overflow-x: auto; font-size: 0.875rem; }
+.bar { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+.meta { font-size: 0.875rem; color: #4b5563; margin: 0.5rem 0 1rem; }
+.status-active { color: #065f46; font-weight: 600; }
+.status-expired { color: #92400e; font-weight: 600; }
+.status-revoked { color: #991b1b; font-weight: 600; }
+.copy-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -774,17 +807,28 @@ th, td { border: 1px solid #d1d5db; padding: 0.5rem; text-align: left; }
     <button type="submit">Logout</button>
   </form>
 </div>
+<p class="meta">Session expires: <strong>{{.SessionExpiresAt}}</strong> (idle timeout: {{.SessionIdleMin}} min)</p>
 {{if .NewToken}}
 <div class="token-box">
   <strong>New Personal Access Token ({{.NewKeyID}}) - Shown Once Only:</strong>
-  <p><code>{{.NewToken}}</code></p>
+  <div class="copy-row">
+    <code id="new-pat-token">{{.NewToken}}</code>
+    <button type="button" id="copy-pat-btn">Copy Token</button>
+    <span id="copy-pat-status" aria-live="polite"></span>
+  </div>
+  {{if .APIBaseURL}}
+  <p>Quick setup:</p>
+  <pre class="snippet" id="pat-env-snippet">export OPENAI_BASE_URL="{{.APIBaseURL}}"
+export OPENAI_API_KEY="{{.NewToken}}"</pre>
+  <button type="button" id="copy-snippet-btn">Copy Env Snippet</button>
+  {{end}}
 </div>
 {{end}}
 <h2>Issue New PAT</h2>
 <form method="POST" action="/ui/pats">
   <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
   <label>Label: <input type="text" name="label" maxlength="64" placeholder="e.g. opencode-dev"></label>
-  <label>TTL (days, max {{.MaxTTLDays}}): <input type="number" name="ttl_days" min="1" max="{{.MaxTTLDays}}" value="30" required></label>
+  <label>TTL (days, max {{.MaxTTLDays}}): <input type="number" name="ttl_days" min="1" max="{{.MaxTTLDays}}" value="{{.DefaultTTLDays}}" required></label>
   <button type="submit">Issue Token</button>
 </form>
 <h2>Your Tokens</h2>
@@ -797,9 +841,11 @@ th, td { border: 1px solid #d1d5db; padding: 0.5rem; text-align: left; }
       <td>{{.Label}}</td>
       <td>{{.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
       <td>{{.ExpiresAt.Format "2006-01-02 15:04:05"}}</td>
-      <td>{{if .Revoked}}Revoked{{else}}Active{{end}}</td>
       <td>
-        {{if not .Revoked}}
+        {{if .Revoked}}<span class="status-revoked">Revoked</span>{{else if .Expired}}<span class="status-expired">Expired</span>{{else}}<span class="status-active">Active</span>{{end}}
+      </td>
+      <td>
+        {{if and (not .Revoked) (not .Expired)}}
         <form method="POST" action="/ui/pats/revoke">
           <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
           <input type="hidden" name="key_id" value="{{.KeyID}}">
@@ -813,9 +859,41 @@ th, td { border: 1px solid #d1d5db; padding: 0.5rem; text-align: left; }
   {{end}}
   </tbody>
 </table>
+{{if .NewToken}}
+<script nonce="{{.ScriptNonce}}">
+(function () {
+  function bindCopy(btnId, srcId, statusId) {
+    var btn = document.getElementById(btnId);
+    var src = document.getElementById(srcId);
+    var st = document.getElementById(statusId);
+    if (!btn || !src || !navigator.clipboard) return;
+    btn.addEventListener("click", function () {
+      navigator.clipboard.writeText(src.textContent || "").then(function () {
+        if (st) st.textContent = "Copied!";
+      });
+    });
+  }
+  bindCopy("copy-pat-btn", "new-pat-token", "copy-pat-status");
+  bindCopy("copy-snippet-btn", "pat-env-snippet", "copy-pat-status");
+})();
+</script>
+{{end}}
 </body>
 </html>
 `))
+
+func (h *Handler) renderSessionExpired(w http.ResponseWriter) {
+	styleNonce, err := randomURLToken(16)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy",
+		fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'", styleNonce))
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = sessionExpiredTemplate.Execute(w, struct{ StyleNonce string }{StyleNonce: styleNonce})
+}
 
 func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, newToken, newKeyID string) {
 	styleNonce, err := randomURLToken(16)
@@ -823,28 +901,76 @@ func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, ne
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	var scriptNonce string
+	csp := fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'", styleNonce)
+	if newToken != "" {
+		scriptNonce, err = randomURLToken(16)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		csp = fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; script-src 'nonce-%s'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'", styleNonce, scriptNonce)
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy",
-		fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'", styleNonce))
+	w.Header().Set("Content-Security-Policy", csp)
+
+	now := h.nowFn().UTC()
+	rawRecords := h.store.ListByUser(sess.UserID)
+	viewRecords := make([]patViewRecord, 0, len(rawRecords))
+	for _, rec := range rawRecords {
+		expired := !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt)
+		status := "Active"
+		if rec.Revoked {
+			status = "Revoked"
+		} else if expired {
+			status = "Expired"
+		}
+		viewRecords = append(viewRecords, patViewRecord{
+			Record:  rec,
+			Expired: expired,
+			Status:  status,
+		})
+	}
+
+	maxTTLDays := h.cfgHolder.Get().OIDC.PATMaxTTLDays
+	defaultTTLDays := 90
+	if maxTTLDays > 0 && maxTTLDays < defaultTTLDays {
+		defaultTTLDays = maxTTLDays
+	}
+
+	apiBaseURL := ""
+	if h.expectedOrigin != "" {
+		apiBaseURL = h.expectedOrigin + "/v1"
+	}
 
 	data := struct {
-		UserID      string
-		DisplayName string
-		CSRFToken   string
-		StyleNonce  string
-		MaxTTLDays  int
-		NewToken    string
-		NewKeyID    string
-		Records     []patstore.Record
+		UserID           string
+		DisplayName      string
+		CSRFToken        string
+		StyleNonce       string
+		ScriptNonce      string
+		MaxTTLDays       int
+		DefaultTTLDays   int
+		SessionExpiresAt string
+		SessionIdleMin   int
+		APIBaseURL       string
+		NewToken         string
+		NewKeyID         string
+		Records          []patViewRecord
 	}{
-		UserID:      sess.UserID,
-		DisplayName: sess.DisplayName,
-		CSRFToken:   sess.CSRFToken,
-		StyleNonce:  styleNonce,
-		MaxTTLDays:  h.cfgHolder.Get().OIDC.PATMaxTTLDays,
-		NewToken:    newToken,
-		NewKeyID:    newKeyID,
-		Records:     h.store.ListByUser(sess.UserID),
+		UserID:           sess.UserID,
+		DisplayName:      sess.DisplayName,
+		CSRFToken:        sess.CSRFToken,
+		StyleNonce:       styleNonce,
+		ScriptNonce:      scriptNonce,
+		MaxTTLDays:       maxTTLDays,
+		DefaultTTLDays:   defaultTTLDays,
+		SessionExpiresAt: sess.AbsoluteExpiresAt.UTC().Format("2006-01-02 15:04:05 UTC"),
+		SessionIdleMin:   int(h.sessionIdleTimeout() / time.Minute),
+		APIBaseURL:       apiBaseURL,
+		NewToken:         newToken,
+		NewKeyID:         newKeyID,
+		Records:          viewRecords,
 	}
 	_ = uiTemplate.Execute(w, data)
 }
