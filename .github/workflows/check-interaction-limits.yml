@@ -1,0 +1,216 @@
+# Daily check for GitHub Repository Interaction Limits.
+#
+# Required setup:
+# 1. Create a Fine-grained Personal Access Token (PAT) scoped ONLY to this repository
+#    with Repository permission "Administration: Read and write"
+#    (GitHub Fine-grained PAT UI does not provide a Read-only option for Administration).
+# 2. Register the token as a repository Actions secret named:
+#    INTERACTION_LIMIT_CHECK_TOKEN
+# 3. Enable email notifications for failed GitHub Actions workflows in your
+#    GitHub account settings (Settings -> Notifications -> Actions).
+#
+# Security notes:
+# - Triggered ONLY on schedule and manual workflow_dispatch (never on pull_request/push).
+# - Uses no third-party actions and requires no repository checkout.
+# - Drops all default GITHUB_TOKEN permissions (permissions: {}).
+# - Performs GET requests only and fails closed on missing/expired tokens or settings.
+name: Check Interaction Limits
+
+on:
+  schedule:
+    # Run daily at 06:15 JST (21:15 UTC)
+    - cron: "15 21 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: check-interaction-limits
+  cancel-in-progress: false
+
+jobs:
+  check-interaction-limits:
+    name: Check Interaction Limits Expiry
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      INTERACTION_LIMIT_CHECK_TOKEN: ${{ secrets.INTERACTION_LIMIT_CHECK_TOKEN }}
+      TARGET_REPOSITORY: ${{ github.repository }}
+      EXPECTED_LIMIT: collaborators_only
+      MIN_REMAINING_DAYS: "7"
+    steps:
+      - name: Verify Interaction Limits status and remaining days
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          settings_url="https://github.com/${TARGET_REPOSITORY}/settings/interaction_limits"
+          renew_cmd="gh api -X PUT repos/${TARGET_REPOSITORY}/interaction-limits -f limit=${EXPECTED_LIMIT} -f expiry=six_months"
+
+          write_summary() {
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              cat >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          }
+
+          if [[ -z "${INTERACTION_LIMIT_CHECK_TOKEN}" ]]; then
+            echo "::error::Secret INTERACTION_LIMIT_CHECK_TOKEN is not configured."
+            write_summary <<EOF
+          ## ❌ Interaction Limits チェック失敗（Secret 未設定）
+
+          リポジトリ Secret \`INTERACTION_LIMIT_CHECK_TOKEN\` が設定されていません。
+
+          ### 対応手順
+          1. GitHub の **Settings → Developer settings → Personal access tokens → Fine-grained tokens** で対象リポジトリを \`${TARGET_REPOSITORY}\` のみに限定し、Repository permissions の \`Administration: Read and write\` を付与した PAT を作成してください。
+          2. リポジトリの **Settings → Secrets and variables → Actions** に \`INTERACTION_LIMIT_CHECK_TOKEN\` として登録してください。
+          EOF
+            exit 1
+          fi
+
+          if ! [[ "${MIN_REMAINING_DAYS}" =~ ^[0-9]+$ ]]; then
+            echo "::error::MIN_REMAINING_DAYS must be a non-negative integer."
+            exit 1
+          fi
+
+          body_file="$(mktemp)"
+          trap 'rm -f "${body_file}"' EXIT
+
+          api_url="${GITHUB_API_URL:-https://api.github.com}/repos/${TARGET_REPOSITORY}/interaction-limits"
+
+          http_code="$(
+            printf 'header = "Authorization: Bearer %s"\n' "${INTERACTION_LIMIT_CHECK_TOKEN}" | \
+              curl -sS --max-time 30 \
+                -K - \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -o "${body_file}" \
+                -w "%{http_code}" \
+                "${api_url}"
+          )"
+
+          if [[ "${http_code}" != "200" ]]; then
+            api_msg="$(jq -r '.message // "unknown error"' "${body_file}" 2>/dev/null || echo "unparseable response")"
+            echo "::error::GitHub API request failed (HTTP ${http_code}): ${api_msg}"
+            write_summary <<EOF
+          ## ❌ Interaction Limits チェック失敗（API エラー: HTTP ${http_code}）
+
+          - **API メッセージ**: \`${api_msg}\`
+          - **考えられる原因**: \`INTERACTION_LIMIT_CHECK_TOKEN\` の有効期限切れ、無効化、または権限不足（\`Administration\` 権限が必要）。
+          - **設定画面**: ${settings_url}
+          EOF
+            exit 1
+          fi
+
+          if ! jq -e . "${body_file}" >/dev/null 2>&1; then
+            echo "::error::GitHub API returned invalid JSON."
+            exit 1
+          fi
+
+          current_limit="$(jq -r '.limit // empty' "${body_file}")"
+          expires_at="$(jq -r '.expires_at // empty' "${body_file}")"
+
+          if [[ -z "${current_limit}" ]]; then
+            echo "::error::Interaction Limits are NOT enabled for ${TARGET_REPOSITORY}."
+            write_summary <<EOF
+          ## ❌ Interaction Limits が未設定です
+
+          リポジトリの Interaction Limits が現在無効（期限切れによる自動解除を含む）になっています。
+
+          ### 再設定方法
+          - Web UI: ${settings_url}
+          - CLI:
+            \`\`\`bash
+            ${renew_cmd}
+            \`\`\`
+          EOF
+            exit 1
+          fi
+
+          if [[ "${current_limit}" != "${EXPECTED_LIMIT}" ]]; then
+            echo "::error::Interaction Limits level is '${current_limit}', expected '${EXPECTED_LIMIT}'."
+            write_summary <<EOF
+          ## ❌ Interaction Limits の設定レベルが期待値と異なります
+
+          - **現在値**: \`${current_limit}\`
+          - **期待値**: \`${EXPECTED_LIMIT}\`
+          - **有効期限**: \`${expires_at:-unknown}\`
+
+          ### 再設定方法
+          - Web UI: ${settings_url}
+          - CLI:
+            \`\`\`bash
+            ${renew_cmd}
+            \`\`\`
+          EOF
+            exit 1
+          fi
+
+          if [[ -z "${expires_at}" ]]; then
+            echo "::error::Interaction Limits response did not include expires_at."
+            exit 1
+          fi
+
+          if ! expires_epoch="$(date -u -d "${expires_at}" +%s 2>/dev/null)"; then
+            echo "::error::Failed to parse expires_at timestamp: ${expires_at}"
+            exit 1
+          fi
+
+          now_epoch="$(date -u +%s)"
+          remaining_seconds=$((expires_epoch - now_epoch))
+          threshold_seconds=$((MIN_REMAINING_DAYS * 86400))
+          expires_jst="$(TZ=Asia/Tokyo date -d "@${expires_epoch}" '+%Y-%m-%d %H:%M:%S %Z')"
+
+          if (( remaining_seconds <= 0 )); then
+            echo "::error::Interaction Limits have already expired (${expires_at} / ${expires_jst})."
+            write_summary <<EOF
+          ## ❌ Interaction Limits の有効期限が切れています
+
+          - **制限レベル**: \`${current_limit}\`
+          - **有効期限 (UTC)**: \`${expires_at}\`
+          - **有効期限 (JST)**: \`${expires_jst}\`
+
+          ### 再設定方法
+          - Web UI: ${settings_url}
+          - CLI:
+            \`\`\`bash
+            ${renew_cmd}
+            \`\`\`
+          EOF
+            exit 1
+          fi
+
+          remaining_days=$((remaining_seconds / 86400))
+          remaining_hours=$(((remaining_seconds % 86400) / 3600))
+
+          if (( remaining_seconds < threshold_seconds )); then
+            echo "::error::Interaction Limits expire in ${remaining_days}d ${remaining_hours}h (< ${MIN_REMAINING_DAYS} days). Renew at ${settings_url}"
+            write_summary <<EOF
+          ## ⚠️ Interaction Limits の再設定が必要です（残り ${remaining_days} 日 ${remaining_hours} 時間）
+
+          有効期限まで **${MIN_REMAINING_DAYS} 日未満** になりました。期限切れ前に再設定してください。
+
+          - **制限レベル**: \`${current_limit}\`
+          - **有効期限 (UTC)**: \`${expires_at}\`
+          - **有効期限 (JST)**: \`${expires_jst}\`
+          - **残り時間**: ${remaining_days} 日 ${remaining_hours} 時間
+
+          ### 再設定方法
+          - Web UI: ${settings_url}
+          - CLI:
+            \`\`\`bash
+            ${renew_cmd}
+            \`\`\`
+          EOF
+            exit 1
+          fi
+
+          echo "OK: Interaction Limits (${current_limit}) valid until ${expires_at} (${expires_jst}), remaining ${remaining_days}d ${remaining_hours}h."
+          write_summary <<EOF
+          ## ✅ Interaction Limits は正常です
+
+          - **制限レベル**: \`${current_limit}\`
+          - **有効期限 (UTC)**: \`${expires_at}\`
+          - **有効期限 (JST)**: \`${expires_jst}\`
+          - **残り時間**: ${remaining_days} 日 ${remaining_hours} 時間（通知しきい値: ${MIN_REMAINING_DAYS} 日未満）
+          EOF
