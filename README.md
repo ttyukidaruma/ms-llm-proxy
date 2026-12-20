@@ -101,3 +101,6 @@ OpenCode v2（`@opencode/cli`）からは `@ai-sdk/openai-compatible` プロバ�
 ## デプロイ資材
 - `deploy/foundry-proxy.service`: `systemd` ハードニング済みユニットファイル
 - `deploy/Dockerfile`: `distroless/static-debian12:nonroot` マルチステージ Dockerfile
+
+## ライセンス
+本プロジェクトは [MIT License](LICENSE) のもとで公開されています。
