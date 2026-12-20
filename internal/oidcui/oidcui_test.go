@@ -25,6 +25,7 @@ import (
 
 	"ms-llm-proxy/internal/audit"
 	"ms-llm-proxy/internal/auth"
+	"ms-llm-proxy/internal/budget"
 	"ms-llm-proxy/internal/config"
 	"ms-llm-proxy/internal/patstore"
 )
@@ -160,6 +161,8 @@ func TestOIDCLoginIssueAndRevokePAT(t *testing.T) {
 	defer appSrv.Close()
 	appSrvURL = appSrv.URL
 
+	monthlyLimit := 50.0
+	dailyLimit := 5.0
 	cfg := &config.Config{
 		OIDC: config.OIDCConfig{
 			Enabled:                      true,
@@ -171,14 +174,26 @@ func TestOIDCLoginIssueAndRevokePAT(t *testing.T) {
 			PATStorePath:                 patPath,
 			PATMaxTTLDays:                90,
 			DefaultRPMLimit:              60,
+			DefaultTPMLimit:              100000,
 			DefaultMaxConcurrentRequests: 4,
-			DefaultAllowedModels:         []string{"gpt-5"},
+			DefaultAllowedModels:         []string{"gpt-5", "gpt-4o"},
+			DefaultMonthlyBudgetUSD:      &monthlyLimit,
+			DefaultDailyBudgetUSD:        &dailyLimit,
 		},
 	}
 	holder := config.NewHolder(cfg)
 
+	budgetTracker, err := budget.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := budgetTracker.RecordForModel("sub-alice", "gpt-5", time.Now().UTC(), time.UTC, 10000, 0, 2000, budget.USDToNanoUSD(5.0)); err != nil {
+		t.Fatal(err)
+	}
+
 	uiHandler, err := New(context.Background(), holder, store, auditLogger, &Options{
-		HTTPClient: idp.Client(),
+		HTTPClient:    idp.Client(),
+		BudgetTracker: budgetTracker,
 	})
 	if err != nil {
 		t.Fatalf("oidcui.New: %v", err)
@@ -197,6 +212,12 @@ func TestOIDCLoginIssueAndRevokePAT(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(bodyBytes), "alice@example.co.jp") {
 		t.Fatalf("expected signed-in dashboard, status=%d body=%s", resp.StatusCode, string(bodyBytes))
+	}
+	html := string(bodyBytes)
+	for _, want := range []string{"Usage &amp; Budget", "$5.0000", "/ $50.00", "/ $5.00", "[Limit Reached]", "gpt-5"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected %q in OIDC dashboard budget section, got:\n%s", want, html)
+		}
 	}
 
 	// Extract CSRF token from rendered HTML.
@@ -241,6 +262,52 @@ func TestOIDCLoginIssueAndRevokePAT(t *testing.T) {
 	keyID, _, ok := auth.ParseToken(issuedToken)
 	if !ok {
 		t.Fatalf("issued token failed ParseToken: %q", issuedToken)
+	}
+
+	// 3b. Least-privilege PAT model scoping (ASVS v5.0 V8.2):
+	// Attempting to request a model outside default_allowed_models must fail with 400.
+	escResp, err := browser.PostForm(appSrvURL+"/ui/pats", url.Values{
+		"csrf_token": {csrfToken},
+		"label":      {"escalated"},
+		"ttl_days":   {"10"},
+		"models":     {"gpt-5", "unauthorized-admin-model"},
+	})
+	if err != nil {
+		t.Fatalf("POST /ui/pats escalated: %v", err)
+	}
+	escResp.Body.Close()
+	if escResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when requesting unpermitted model scope, got %d", escResp.StatusCode)
+	}
+
+	// Narrowing to an allowed subset ("gpt-5") succeeds and records only that subset.
+	scopedResp, err := browser.PostForm(appSrvURL+"/ui/pats", url.Values{
+		"csrf_token": {csrfToken},
+		"label":      {"scoped-only"},
+		"ttl_days":   {"10"},
+		"models":     {"gpt-5"},
+	})
+	if err != nil {
+		t.Fatalf("POST /ui/pats scoped: %v", err)
+	}
+	scopedBody, _ := io.ReadAll(scopedResp.Body)
+	scopedResp.Body.Close()
+	if scopedResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for scoped PAT, got %d: %s", scopedResp.StatusCode, string(scopedBody))
+	}
+	if sm := tokRe.FindSubmatch(scopedBody); len(sm) >= 2 {
+		scopedPrincipal, _, err := auth.NewAuthenticator(holder, store).Authenticate(string(sm[1]), time.Now().UTC())
+		if err != nil {
+			t.Fatalf("Authenticate scoped PAT: %v", err)
+		}
+		if !scopedPrincipal.AllowsModel("gpt-5") || scopedPrincipal.AllowsModel("gpt-4o") {
+			t.Fatalf("expected PAT strictly scoped to [gpt-5], got %v", scopedPrincipal.AllowedModels)
+		}
+		if scopedPrincipal.TPMLimit != 100000 {
+			t.Fatalf("expected PAT TPMLimit=100000, got %d", scopedPrincipal.TPMLimit)
+		}
+	} else {
+		t.Fatalf("scoped PAT token not found in HTML")
 	}
 
 	// 4. Verify the issued PAT authenticates via auth.Authenticator under immutable OIDC sub (ASVS v5.0 V10.5.2).

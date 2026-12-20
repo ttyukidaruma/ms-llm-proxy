@@ -18,8 +18,10 @@ import (
 
 	"ms-llm-proxy/internal/audit"
 	"ms-llm-proxy/internal/auth"
+	"ms-llm-proxy/internal/budget"
 	"ms-llm-proxy/internal/config"
 	"ms-llm-proxy/internal/foundry"
+	"ms-llm-proxy/internal/metrics"
 	"ms-llm-proxy/internal/oidcui"
 	"ms-llm-proxy/internal/patstore"
 	"ms-llm-proxy/internal/proxy"
@@ -37,7 +39,7 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		printUsage(stderr)
-		return errors.New("subcommand required (serve | keygen)")
+		return errors.New("subcommand required (serve | keygen | validate)")
 	}
 
 	switch args[0] {
@@ -45,6 +47,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runServe(args[1:], stdout)
 	case "keygen":
 		return runKeygen(args[1:], stdout, stderr)
+	case "validate":
+		return runValidate(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
@@ -57,7 +61,31 @@ func run(args []string, stdout, stderr io.Writer) error {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  foundry-proxy serve --config <config.json>")
+	fmt.Fprintln(w, "  foundry-proxy validate --config <config.json>")
 	fmt.Fprintln(w, "  foundry-proxy keygen --user <user_id> --days <valid_days>")
+}
+
+func runValidate(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "config.json", "Path to JSON configuration file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "config valid: listen_addr=%s tls=%v models=%d users=%d router_strategy=%s guardrails=%v metrics=%v\n",
+		cfg.Server.ListenAddr,
+		cfg.Server.TLS.Enabled,
+		len(cfg.Foundry.ModelMappings),
+		len(cfg.Users),
+		cfg.Router.Strategy,
+		cfg.Guardrails.Enabled,
+		cfg.Metrics.Enabled,
+	)
+	return nil
 }
 
 func runKeygen(args []string, stdout, stderr io.Writer) error {
@@ -138,9 +166,36 @@ func runServe(args []string, stdout io.Writer) error {
 		return fmt.Errorf("init foundry auth: %w", err)
 	}
 
+	budgetTracker, err := budget.Open(cfg.Budget.StorePath)
+	if err != nil {
+		_ = auditLogger.Shutdown(context.Background())
+		return fmt.Errorf("open budget store: %w", err)
+	}
+
+	var metricsReg *metrics.Registry
+	var metricsAuthToken string
+	if cfg.Metrics.Enabled {
+		metricsReg = metrics.NewRegistry(auditLogger.IsHealthy, auditLogger.DroppedCount)
+		if cfg.Metrics.AuthTokenEnv != "" {
+			metricsAuthToken, err = config.LoadSecret(cfg.Metrics.AuthTokenEnv)
+			if err != nil {
+				_ = auditLogger.Shutdown(context.Background())
+				return fmt.Errorf("load metrics auth token (%s): %w", cfg.Metrics.AuthTokenEnv, err)
+			}
+		}
+	}
+
 	authenticator := auth.NewAuthenticator(cfgHolder, store)
 	limiter := ratelimit.New()
-	proxyHandler, err := proxy.NewHandler(cfgHolder, authenticator, limiter, auditLogger, foundryAuth)
+	proxyHandler, err := proxy.NewHandler(
+		cfgHolder,
+		authenticator,
+		limiter,
+		auditLogger,
+		foundryAuth,
+		proxy.WithBudgetTracker(budgetTracker),
+		proxy.WithMetrics(metricsReg),
+	)
 	if err != nil {
 		_ = auditLogger.Shutdown(context.Background())
 		return fmt.Errorf("init proxy handler: %w", err)
@@ -149,9 +204,29 @@ func runServe(args []string, stdout io.Writer) error {
 	mux := http.NewServeMux()
 	proxyHandler.RegisterRoutes(mux)
 
+	var metricsSrv *http.Server
+	if cfg.Metrics.Enabled && metricsReg != nil {
+		metricsHandler := metricsReg.HTTPHandler(metricsAuthToken, cfg.Server.AuthFailureRPM)
+		if cfg.Metrics.ListenAddr == "" {
+			mux.Handle("GET /metrics", metricsHandler)
+		} else {
+			metricsMux := http.NewServeMux()
+			metricsMux.Handle("GET /metrics", metricsHandler)
+			metricsSrv = &http.Server{
+				Addr:              cfg.Metrics.ListenAddr,
+				Handler:           proxy.SecurityMiddleware(metricsMux, false, auditLogger),
+				ReadHeaderTimeout: time.Duration(cfg.Server.ReadHeaderTimeoutSec) * time.Second,
+				IdleTimeout:       time.Duration(cfg.Server.IdleTimeoutSec) * time.Second,
+				WriteTimeout:      15 * time.Second,
+			}
+		}
+	}
+
 	if cfg.OIDC.Enabled {
 		initCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		uiHandler, err := oidcui.New(initCtx, cfgHolder, store, auditLogger, nil)
+		uiHandler, err := oidcui.New(initCtx, cfgHolder, store, auditLogger, &oidcui.Options{
+			BudgetTracker: budgetTracker,
+		})
 		cancel()
 		if err != nil {
 			_ = auditLogger.Shutdown(context.Background())
@@ -192,8 +267,24 @@ func runServe(args []string, stdout io.Writer) error {
 		}
 	}
 
+	var metricsLn net.Listener
+	if metricsSrv != nil {
+		metricsLn, err = net.Listen("tcp", cfg.Metrics.ListenAddr)
+		if err != nil {
+			_ = ln.Close()
+			_ = auditLogger.Shutdown(context.Background())
+			return fmt.Errorf("listen metrics %s: %w", cfg.Metrics.ListenAddr, err)
+		}
+		go func() {
+			if mErr := metricsSrv.Serve(metricsLn); mErr != nil && !errors.Is(mErr, http.ErrServerClosed) {
+				auditLogger.LogControl(slog.LevelError, "metrics_server", "system", "", "error", mErr.Error())
+			}
+		}()
+	}
+
 	auditLogger.LogControl(slog.LevelInfo, "server_start", "system", "", "success",
-		fmt.Sprintf("listen_addr=%s tls=%v failure_mode=%s", cfg.Server.ListenAddr, cfg.Server.TLS.Enabled, cfg.Audit.FailureMode))
+		fmt.Sprintf("listen_addr=%s tls=%v failure_mode=%s metrics=%v guardrails=%v",
+			cfg.Server.ListenAddr, cfg.Server.TLS.Enabled, cfg.Audit.FailureMode, cfg.Metrics.Enabled, cfg.Guardrails.Enabled))
 
 	// Watch SIGHUP for zero-downtime config and TLS certificate reload.
 	sighupCh := make(chan os.Signal, 1)
@@ -237,6 +328,11 @@ func runServe(args []string, stdout io.Writer) error {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		auditLogger.LogControl(slog.LevelError, "server_stop", "system", "", "http_shutdown_error", err.Error())
+	}
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+			auditLogger.LogControl(slog.LevelError, "metrics_stop", "system", "", "http_shutdown_error", err.Error())
+		}
 	}
 
 	auditFlushCtx, flushCancel := context.WithTimeout(context.Background(), 30*time.Second)

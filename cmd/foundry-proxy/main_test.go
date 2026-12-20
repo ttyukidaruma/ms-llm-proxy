@@ -83,3 +83,23 @@ func TestReloadAllKeepsPreviousConfigOnFailure(t *testing.T) {
 		t.Fatalf("expected new deployment d2 after reload, got %+v", r)
 	}
 }
+
+func TestValidateCLI(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"validate", "--config", "../../config.example.json"}, &out, &errBuf); err != nil {
+		t.Fatalf("validate config.example.json failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "config valid:") {
+		t.Fatalf("unexpected validate output: %s", out.String())
+	}
+
+	badPath := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{"unknown":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"validate", "--config", badPath}, &out, &errBuf); err == nil {
+		t.Fatal("expected validate to fail on invalid config")
+	}
+}

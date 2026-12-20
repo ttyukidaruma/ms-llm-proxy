@@ -28,6 +28,7 @@ import (
 
 	"ms-llm-proxy/internal/audit"
 	"ms-llm-proxy/internal/auth"
+	"ms-llm-proxy/internal/budget"
 	"ms-llm-proxy/internal/config"
 	"ms-llm-proxy/internal/patstore"
 	"ms-llm-proxy/internal/ratelimit"
@@ -71,6 +72,7 @@ type serverSession struct {
 type Handler struct {
 	cfgHolder         *config.Holder
 	store             *patstore.Store
+	budgetTracker     *budget.Tracker
 	auditLogger       *audit.Logger
 	verifier          *oidc.IDTokenVerifier
 	oauth2Cfg         oauth2.Config
@@ -89,10 +91,11 @@ type Handler struct {
 	pendingStates map[string]time.Time
 }
 
-// Options configures optional HTTP client / clock overrides (primarily for tests).
+// Options configures optional dependencies and clock overrides.
 type Options struct {
-	HTTPClient *http.Client
-	NowFn      func() time.Time
+	HTTPClient    *http.Client
+	NowFn         func() time.Time
+	BudgetTracker *budget.Tracker
 }
 
 // New initializes the OIDC provider via discovery and prepares HKDF-derived encrypted session handling.
@@ -111,9 +114,11 @@ func New(ctx context.Context, cfgHolder *config.Holder, store *patstore.Store, a
 	}
 
 	var httpClient *http.Client
+	var budgetTracker *budget.Tracker
 	nowFn := time.Now
 	if opts != nil {
 		httpClient = opts.HTTPClient
+		budgetTracker = opts.BudgetTracker
 		if opts.NowFn != nil {
 			nowFn = opts.NowFn
 		}
@@ -155,6 +160,7 @@ func New(ctx context.Context, cfgHolder *config.Holder, store *patstore.Store, a
 	return &Handler{
 		cfgHolder:         cfgHolder,
 		store:             store,
+		budgetTracker:     budgetTracker,
 		auditLogger:       auditLogger,
 		verifier:          provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
 		oauth2Cfg: oauth2.Config{
@@ -444,6 +450,33 @@ func (h *Handler) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Optional least-privilege model scoping (ASVS v5.0 V8.2):
+	// Users may narrow a PAT to a strict subset of default_allowed_models, never widen it.
+	allowedModels := slices.Clone(cfg.DefaultAllowedModels)
+	if requested := r.Form["models"]; len(requested) > 0 {
+		scoped := make([]string, 0, len(requested))
+		seen := make(map[string]struct{}, len(requested))
+		for _, m := range requested {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
+			if !slices.Contains(cfg.DefaultAllowedModels, m) {
+				http.Error(w, "requested model scope is not permitted", http.StatusBadRequest)
+				return
+			}
+			if _, dup := seen[m]; !dup {
+				seen[m] = struct{}{}
+				scoped = append(scoped, m)
+			}
+		}
+		if len(scoped) == 0 {
+			http.Error(w, "at least one allowed model must be selected", http.StatusBadRequest)
+			return
+		}
+		allowedModels = scoped
+	}
+
 	fullToken, keyID, shaHex, err := auth.GenerateKey()
 	if err != nil {
 		http.Error(w, "failed to generate key", http.StatusInternalServerError)
@@ -460,8 +493,9 @@ func (h *Handler) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     now,
 		ExpiresAt:     now.Add(time.Duration(ttlDays) * 24 * time.Hour),
 		RPMLimit:      cfg.DefaultRPMLimit,
+		TPMLimit:      cfg.DefaultTPMLimit,
 		MaxConcurrent: cfg.DefaultMaxConcurrentRequests,
-		AllowedModels: slices.Clone(cfg.DefaultAllowedModels),
+		AllowedModels: allowedModels,
 	}
 	if err := h.store.Create(rec); err != nil {
 		h.auditLogger.LogControl(slog.LevelError, "pat_issued", sess.UserID, keyID, "failed", err.Error())
@@ -469,7 +503,7 @@ func (h *Handler) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.auditLogger.LogControl(slog.LevelInfo, "pat_issued", sess.UserID, keyID, "success", fmt.Sprintf("ttl_days=%d", ttlDays))
+	h.auditLogger.LogControl(slog.LevelInfo, "pat_issued", sess.UserID, keyID, "success", fmt.Sprintf("ttl_days=%d models=%d", ttlDays, len(allowedModels)))
 	h.renderDashboard(w, sess, fullToken, keyID)
 }
 
@@ -754,8 +788,9 @@ func sanitizeLogToken(s string) string {
 
 type patViewRecord struct {
 	patstore.Record
-	Expired bool
-	Status  string
+	Expired    bool
+	Status     string
+	ModelsText string
 }
 
 var sessionExpiredTemplate = template.Must(template.New("session_expired").Parse(`<!doctype html>
@@ -789,6 +824,8 @@ body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; 
 table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
 th, td { border: 1px solid #d1d5db; padding: 0.5rem; text-align: left; }
 .token-box { background: #fef3c7; border: 1px solid #f59e0b; padding: 1rem; margin: 1rem 0; word-break: break-all; }
+.budget-box { background: #f9fafb; border: 1px solid #d1d5db; padding: 0.75rem 1rem; margin: 1rem 0; }
+.budget-exceeded { color: #b91c1c; font-weight: 600; }
 .snippet { background: #f3f4f6; border: 1px solid #d1d5db; padding: 0.75rem; overflow-x: auto; font-size: 0.875rem; }
 .bar { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
 .meta { font-size: 0.875rem; color: #4b5563; margin: 0.5rem 0 1rem; }
@@ -808,6 +845,41 @@ th, td { border: 1px solid #d1d5db; padding: 0.5rem; text-align: left; }
   </form>
 </div>
 <p class="meta">Session expires: <strong>{{.SessionExpiresAt}}</strong> (idle timeout: {{.SessionIdleMin}} min)</p>
+{{if .ShowBudget}}
+<div class="budget-box">
+  <h2>Usage &amp; Budget</h2>
+  <p>
+    Monthly ({{.Budget.MonthKey}} {{.Budget.Timezone}}):
+    <strong>{{.MonthlySpentText}}</strong>
+    {{if .HasMonthlyLimit}}/ {{.MonthlyLimitText}}{{else}}(Unlimited){{end}}
+    {{if .MonthlyExceeded}}<span class="budget-exceeded">[Limit Reached]</span>{{end}}
+  </p>
+  {{if .ShowDaily}}
+  <p>
+    Daily ({{.Budget.DayKey}} {{.Budget.Timezone}}):
+    <strong>{{.DailySpentText}}</strong>
+    {{if .HasDailyLimit}}/ {{.DailyLimitText}}{{else}}(Unlimited){{end}}
+    {{if .DailyExceeded}}<span class="budget-exceeded">[Limit Reached]</span>{{end}}
+  </p>
+  {{end}}
+  {{if .Budget.ByModel}}
+  <table>
+    <thead><tr><th>Model</th><th>Requests</th><th>Prompt Tokens</th><th>Completion Tokens</th><th>Monthly Spend</th></tr></thead>
+    <tbody>
+    {{range .Budget.ByModel}}
+      <tr>
+        <td><code>{{.Model}}</code></td>
+        <td>{{.RequestCount}}</td>
+        <td>{{.PromptTokens}}</td>
+        <td>{{.CompletionTokens}}</td>
+        <td>${{printf "%.4f" .MonthlySpentUSD}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{end}}
+</div>
+{{end}}
 {{if .NewToken}}
 <div class="token-box">
   <strong>New Personal Access Token ({{.NewKeyID}}) - Shown Once Only:</strong>
@@ -829,16 +901,25 @@ export OPENAI_API_KEY="{{.NewToken}}"</pre>
   <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
   <label>Label: <input type="text" name="label" maxlength="64" placeholder="e.g. opencode-dev"></label>
   <label>TTL (days, max {{.MaxTTLDays}}): <input type="number" name="ttl_days" min="1" max="{{.MaxTTLDays}}" value="{{.DefaultTTLDays}}" required></label>
+  {{if .DefaultModels}}
+  <div>
+    <span>Allowed Models (optional subset):</span>
+    {{range .DefaultModels}}
+    <label><input type="checkbox" name="models" value="{{.}}" checked> <code>{{.}}</code></label>
+    {{end}}
+  </div>
+  {{end}}
   <button type="submit">Issue Token</button>
 </form>
 <h2>Your Tokens</h2>
 <table>
-  <thead><tr><th>Key ID</th><th>Label</th><th>Created (UTC)</th><th>Expires (UTC)</th><th>Status</th><th>Action</th></tr></thead>
+  <thead><tr><th>Key ID</th><th>Label</th><th>Models</th><th>Created (UTC)</th><th>Expires (UTC)</th><th>Status</th><th>Action</th></tr></thead>
   <tbody>
   {{range .Records}}
     <tr>
       <td><code>{{.KeyID}}</code></td>
       <td>{{.Label}}</td>
+      <td><code>{{.ModelsText}}</code></td>
       <td>{{.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
       <td>{{.ExpiresAt.Format "2006-01-02 15:04:05"}}</td>
       <td>
@@ -855,7 +936,7 @@ export OPENAI_API_KEY="{{.NewToken}}"</pre>
       </td>
     </tr>
   {{else}}
-    <tr><td colspan="6">No tokens issued yet.</td></tr>
+    <tr><td colspan="7">No tokens issued yet.</td></tr>
   {{end}}
   </tbody>
 </table>
@@ -914,7 +995,28 @@ func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, ne
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", csp)
 
+	cfg := h.cfgHolder.Get()
 	now := h.nowFn().UTC()
+	var (
+		showBudget      bool
+		showDaily       bool
+		snap            budget.Snapshot
+		hasMonthlyLimit bool
+		hasDailyLimit   bool
+		monthlyExceeded bool
+		dailyExceeded   bool
+	)
+	if h.budgetTracker != nil {
+		monthlyLimit, dailyLimit := cfg.ResolveUserBudget(sess.UserID, true)
+		snap = h.budgetTracker.GetSnapshot(sess.UserID, now, cfg.BudgetLocation(), monthlyLimit, dailyLimit)
+		hasMonthlyLimit = monthlyLimit > 0
+		hasDailyLimit = dailyLimit > 0
+		showBudget = hasMonthlyLimit || hasDailyLimit || snap.MonthlySpentUSD > 0 || snap.DailySpentUSD > 0 || snap.RequestCount > 0
+		showDaily = hasDailyLimit || snap.DailySpentUSD > 0
+		monthlyExceeded = hasMonthlyLimit && budget.USDToNanoUSD(snap.MonthlySpentUSD) >= budget.USDToNanoUSD(monthlyLimit)
+		dailyExceeded = hasDailyLimit && budget.USDToNanoUSD(snap.DailySpentUSD) >= budget.USDToNanoUSD(dailyLimit)
+	}
+
 	rawRecords := h.store.ListByUser(sess.UserID)
 	viewRecords := make([]patViewRecord, 0, len(rawRecords))
 	for _, rec := range rawRecords {
@@ -926,13 +1028,14 @@ func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, ne
 			status = "Expired"
 		}
 		viewRecords = append(viewRecords, patViewRecord{
-			Record:  rec,
-			Expired: expired,
-			Status:  status,
+			Record:     rec,
+			Expired:    expired,
+			Status:     status,
+			ModelsText: strings.Join(rec.AllowedModels, ", "),
 		})
 	}
 
-	maxTTLDays := h.cfgHolder.Get().OIDC.PATMaxTTLDays
+	maxTTLDays := cfg.OIDC.PATMaxTTLDays
 	defaultTTLDays := 90
 	if maxTTLDays > 0 && maxTTLDays < defaultTTLDays {
 		defaultTTLDays = maxTTLDays
@@ -951,12 +1054,24 @@ func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, ne
 		ScriptNonce      string
 		MaxTTLDays       int
 		DefaultTTLDays   int
+		DefaultModels    []string
 		SessionExpiresAt string
 		SessionIdleMin   int
 		APIBaseURL       string
 		NewToken         string
 		NewKeyID         string
 		Records          []patViewRecord
+		ShowBudget       bool
+		ShowDaily        bool
+		Budget           budget.Snapshot
+		HasMonthlyLimit  bool
+		HasDailyLimit    bool
+		MonthlyExceeded  bool
+		DailyExceeded    bool
+		MonthlySpentText string
+		MonthlyLimitText string
+		DailySpentText   string
+		DailyLimitText   string
 	}{
 		UserID:           sess.UserID,
 		DisplayName:      sess.DisplayName,
@@ -965,12 +1080,24 @@ func (h *Handler) renderDashboard(w http.ResponseWriter, sess *serverSession, ne
 		ScriptNonce:      scriptNonce,
 		MaxTTLDays:       maxTTLDays,
 		DefaultTTLDays:   defaultTTLDays,
+		DefaultModels:    cfg.OIDC.DefaultAllowedModels,
 		SessionExpiresAt: sess.AbsoluteExpiresAt.UTC().Format("2006-01-02 15:04:05 UTC"),
 		SessionIdleMin:   int(h.sessionIdleTimeout() / time.Minute),
 		APIBaseURL:       apiBaseURL,
 		NewToken:         newToken,
 		NewKeyID:         newKeyID,
 		Records:          viewRecords,
+		ShowBudget:       showBudget,
+		ShowDaily:        showDaily,
+		Budget:           snap,
+		HasMonthlyLimit:  hasMonthlyLimit,
+		HasDailyLimit:    hasDailyLimit,
+		MonthlyExceeded:  monthlyExceeded,
+		DailyExceeded:    dailyExceeded,
+		MonthlySpentText: fmt.Sprintf("$%.4f", snap.MonthlySpentUSD),
+		MonthlyLimitText: fmt.Sprintf("$%.2f", snap.MonthlyLimitUSD),
+		DailySpentText:   fmt.Sprintf("$%.4f", snap.DailySpentUSD),
+		DailyLimitText:   fmt.Sprintf("$%.2f", snap.DailyLimitUSD),
 	}
 	_ = uiTemplate.Execute(w, data)
 }
