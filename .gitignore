@@ -29,3 +29,6 @@ pats.json
 .DS_Store
 *.swp
 *~
+
+# Git worktrees for concurrent multi-agent development
+/.worktrees/
