@@ -74,5 +74,5 @@ jobs:
       - name: Run gosec via golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2
+          version: v2.16
           args: --default=none --enable=gosec
