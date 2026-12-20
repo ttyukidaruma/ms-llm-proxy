@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -115,10 +116,13 @@ func (h *Handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	reqID := audit.NewRequestID(now)
+	w.Header().Set("X-Request-Id", reqID)
 	cfg := h.cfgHolder.Get()
 
 	if h.authFailLim.IsLimited(r.RemoteAddr, cfg.Server.AuthFailureRPM) {
 		h.logReject(now, reqID, "", "", r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
+		retryAfter := h.authFailLim.RetryAfterSeconds(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Too many authentication failures. Please try again later.")
 		return
 	}
@@ -141,7 +145,7 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	releaseLimit, err := h.limiter.Acquire(principal.UserID, principal.RPMLimit, principal.MaxConcurrent)
 	if err != nil {
 		h.logReject(now, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusTooManyRequests, "rate_limited", err.Error())
-		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Rate or concurrency limit exceeded.")
+		h.writeRateLimitError(w, principal.UserID, err)
 		return
 	}
 	defer releaseLimit()
@@ -176,11 +180,14 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	start := time.Now().UTC()
 	reqID := audit.NewRequestID(start)
+	w.Header().Set("X-Request-Id", reqID)
 	cfg := h.cfgHolder.Get()
 
 	// 1. Pre-auth brute-force protection (ASVS v5.0 V6.3.1) & personal API key authentication.
 	if h.authFailLim.IsLimited(r.RemoteAddr, cfg.Server.AuthFailureRPM) {
 		h.logReject(start, reqID, "", "", r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
+		retryAfter := h.authFailLim.RetryAfterSeconds(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Too many authentication failures. Please try again later.")
 		return
 	}
@@ -255,7 +262,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	releaseLimit, err := h.limiter.Acquire(principal.UserID, principal.RPMLimit, principal.MaxConcurrent)
 	if err != nil {
 		h.logReject(start, reqID, principal.UserID, principal.KeyID, r, requestedModel, route.Deployment, route.APIStyle, http.StatusTooManyRequests, "rate_limited", err.Error())
-		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Rate or concurrency limit exceeded.")
+		h.writeRateLimitError(w, principal.UserID, err)
 		return
 	}
 	defer releaseLimit()
@@ -663,6 +670,16 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (h *Handler) writeRateLimitError(w http.ResponseWriter, userID string, limitErr error) {
+	retryAfter := h.limiter.RetryAfterSeconds(userID, limitErr)
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	msg := "Rate limit exceeded (requests per minute). Please retry after the indicated delay."
+	if errors.Is(limitErr, ratelimit.ErrConcurrencyLimitExceeded) {
+		msg = "Concurrent request limit exceeded. Please wait for in-flight requests to complete."
+	}
+	writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", msg)
 }
 
 func writeOpenAIError(w http.ResponseWriter, status int, errType, msg string) {

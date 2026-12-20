@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"errors"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -46,6 +47,10 @@ func (l *Limiter) Acquire(userID string, rpmLimit, maxConcurrent int) (func(), e
 		l.users[userID] = b
 	}
 
+	if maxConcurrent > 0 && b.active >= maxConcurrent {
+		return nil, ErrConcurrencyLimitExceeded
+	}
+
 	if rpmLimit > 0 {
 		if b.limiter == nil || b.rpm != rpmLimit {
 			b.rpm = rpmLimit
@@ -54,10 +59,6 @@ func (l *Limiter) Acquire(userID string, rpmLimit, maxConcurrent int) (func(), e
 		if !b.limiter.Allow() {
 			return nil, ErrRPMLimitExceeded
 		}
-	}
-
-	if maxConcurrent > 0 && b.active >= maxConcurrent {
-		return nil, ErrConcurrencyLimitExceeded
 	}
 
 	b.active++
@@ -82,6 +83,21 @@ func (l *Limiter) ActiveCount(userID string) int {
 		return b.active
 	}
 	return 0
+}
+
+// RetryAfterSeconds returns a recommended Retry-After delay in whole seconds (>= 1)
+// for a rate-limited request by userID without consuming additional quota.
+func (l *Limiter) RetryAfterSeconds(userID string, limitErr error) int {
+	if errors.Is(limitErr, ErrConcurrencyLimitExceeded) {
+		return 1
+	}
+	l.mu.Lock()
+	var lim *rate.Limiter
+	if b, ok := l.users[userID]; ok {
+		lim = b.limiter
+	}
+	l.mu.Unlock()
+	return retryAfterFromLimiter(lim, time.Now())
 }
 
 type ipBucket struct {
@@ -154,6 +170,40 @@ func (l *IPRateLimiter) IsLimited(remoteAddr string, rpm int) bool {
 		return false
 	}
 	return b.limiter.TokensAt(now) < 1.0
+}
+
+// RetryAfterSeconds returns a recommended Retry-After delay in whole seconds (>= 1)
+// when remoteAddr is rate-limited.
+func (l *IPRateLimiter) RetryAfterSeconds(remoteAddr string, rpm int) int {
+	if l == nil || rpm <= 0 {
+		return 1
+	}
+	host := extractClientIP(remoteAddr)
+	now := l.nowFn()
+
+	l.mu.Lock()
+	var lim *rate.Limiter
+	if b, ok := l.buckets[host]; ok && b.rpm == rpm {
+		lim = b.limiter
+	}
+	l.mu.Unlock()
+	return retryAfterFromLimiter(lim, now)
+}
+
+func retryAfterFromLimiter(lim *rate.Limiter, now time.Time) int {
+	if lim == nil {
+		return 1
+	}
+	tokens := lim.TokensAt(now)
+	ratePerSec := float64(lim.Limit())
+	if tokens >= 1.0 || ratePerSec <= 0 {
+		return 1
+	}
+	secs := int(math.Ceil((1.0 - tokens) / ratePerSec))
+	if secs < 1 {
+		return 1
+	}
+	return secs
 }
 
 func (l *IPRateLimiter) evictStaleLocked(now time.Time) {
