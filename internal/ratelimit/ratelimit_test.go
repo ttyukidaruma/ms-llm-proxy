@@ -1,6 +1,9 @@
 package ratelimit
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestRPMAndConcurrencyLimits(t *testing.T) {
 	lim := New()
@@ -86,6 +89,44 @@ func TestRetryAfterSeconds(t *testing.T) {
 	}
 	if sec := lim.RetryAfterSeconds("charlie", ErrConcurrencyLimitExceeded); sec != 1 {
 		t.Fatalf("expected Retry-After=1 for concurrency limit, got %d", sec)
+	}
+}
+
+func TestTPMLimitAndRefill(t *testing.T) {
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	lim := New()
+	lim.SetNowFunc(func() time.Time { return now })
+
+	// TPM=600 (10 tokens/sec), RPM=60, MaxConcurrent=4.
+	rel, q, err := lim.AcquireWithTPM("alice", 60, 600, 4)
+	if err != nil {
+		t.Fatalf("first acquire failed: %v", err)
+	}
+	if q.TPMLimit != 600 || q.TPMRemaining != 600 || q.RPMLimit != 60 {
+		t.Fatalf("unexpected initial quota status: %+v", q)
+	}
+	rel()
+
+	// Consume 650 tokens (50 tokens over limit -> -50 debt => needs ~6s to recover >= 1 token).
+	lim.RecordTokens("alice", 600, 650)
+
+	_, deniedQ, err := lim.AcquireWithTPM("alice", 60, 600, 4)
+	if err != ErrTPMLimitExceeded {
+		t.Fatalf("expected ErrTPMLimitExceeded, got %v", err)
+	}
+	if deniedQ.RetryAfterSec < 5 {
+		t.Fatalf("expected RetryAfterSec >= 5, got %+v", deniedQ)
+	}
+
+	// Advance clock by 6 seconds (+60 tokens -> +10 remaining) -> allowed again!
+	now = now.Add(6 * time.Second)
+	rel2, okQ, err := lim.AcquireWithTPM("alice", 60, 600, 4)
+	if err != nil {
+		t.Fatalf("expected acquire after TPM refill, got %v", err)
+	}
+	defer rel2()
+	if okQ.TPMRemaining < 9 {
+		t.Fatalf("expected >= 9 remaining tokens after refill, got %+v", okQ)
 	}
 }
 

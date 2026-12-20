@@ -105,28 +105,36 @@ func SanitizeHeaders(h http.Header) map[string][]string {
 
 // DataPlaneEntry holds Layer 1 audit metadata for an LLM request.
 type DataPlaneEntry struct {
-	Timestamp         time.Time
-	RequestID         string
-	UserID            string
-	KeyID             string
-	RemoteAddr        string
-	EndpointPath      string
-	ModelRequested    string
-	ModelDeployment   string
-	APIStyle          string
-	StatusCode        int
-	Outcome           string
-	LatencyMS         int64
-	PromptTokens      int64
-	CompletionTokens  int64
-	RequestBytes      int64
-	ResponseBytes     int64
-	Aborted           bool
-	ResponseTruncated bool
-	AuditStatus       string
-	PayloadFile       string
-	PayloadSHA256     string
-	ErrorDetail       string
+	Timestamp          time.Time
+	RequestID          string
+	UserID             string
+	KeyID              string
+	RemoteAddr         string
+	EndpointPath       string
+	ModelRequested     string
+	ModelServed        string
+	ModelDeployment    string
+	APIStyle           string
+	StatusCode         int
+	Outcome            string
+	LatencyMS          int64
+	PromptTokens       int64
+	CachedPromptTokens int64
+	CompletionTokens   int64
+	EstimatedCostUSD   float64
+	MonthlySpentUSD    float64
+	RequestBytes       int64
+	ResponseBytes      int64
+	AttemptedRetries   int
+	AttemptedFallbacks int
+	GuardrailAction    string
+	GuardrailRules     []string
+	Aborted            bool
+	ResponseTruncated  bool
+	AuditStatus        string
+	PayloadFile        string
+	PayloadSHA256      string
+	ErrorDetail        string
 }
 
 // PayloadRecord holds Layer 2 prompt/response bodies persisted as gzip-compressed JSON.
@@ -542,7 +550,10 @@ func (l *Logger) emitDataPlane(level slog.Level, e DataPlaneEntry) {
 		slog.String("outcome", e.Outcome),
 		slog.Int64("latency_ms", e.LatencyMS),
 		slog.Int64("prompt_tokens", e.PromptTokens),
+		slog.Int64("cached_prompt_tokens", e.CachedPromptTokens),
 		slog.Int64("completion_tokens", e.CompletionTokens),
+		slog.Float64("estimated_cost_usd", e.EstimatedCostUSD),
+		slog.Float64("monthly_spent_usd", e.MonthlySpentUSD),
 		slog.Int64("request_bytes", e.RequestBytes),
 		slog.Int64("response_bytes", e.ResponseBytes),
 		slog.Bool("aborted", e.Aborted),
@@ -550,6 +561,21 @@ func (l *Logger) emitDataPlane(level slog.Level, e DataPlaneEntry) {
 		slog.String("audit_status", e.AuditStatus),
 		slog.String("payload_file", e.PayloadFile),
 		slog.String("payload_sha256", e.PayloadSHA256),
+	}
+	if e.ModelServed != "" && e.ModelServed != e.ModelRequested {
+		attrs = append(attrs, slog.String("model_served", e.ModelServed))
+	}
+	if e.AttemptedRetries > 0 {
+		attrs = append(attrs, slog.Int("attempted_retries", e.AttemptedRetries))
+	}
+	if e.AttemptedFallbacks > 0 {
+		attrs = append(attrs, slog.Int("attempted_fallbacks", e.AttemptedFallbacks))
+	}
+	if e.GuardrailAction != "" && len(e.GuardrailRules) > 0 {
+		attrs = append(attrs,
+			slog.String("guardrail_action", e.GuardrailAction),
+			slog.Any("guardrail_rules", e.GuardrailRules),
+		)
 	}
 	if e.ErrorDetail != "" {
 		attrs = append(attrs, slog.String("error_detail", e.ErrorDetail))

@@ -30,8 +30,10 @@ type Principal struct {
 	UserID        string
 	KeyID         string
 	RPMLimit      int
+	TPMLimit      int
 	MaxConcurrent int
 	AllowedModels []string
+	FromOIDC      bool
 }
 
 // AllowsModel reports whether the principal is authorized to call model.
@@ -148,6 +150,7 @@ func (a *Authenticator) Authenticate(token string, now time.Time) (*Principal, s
 					UserID:        u.UserID,
 					KeyID:         k.KeyID,
 					RPMLimit:      u.RPMLimit,
+					TPMLimit:      u.TPMLimit,
 					MaxConcurrent: u.MaxConcurrentRequests,
 					AllowedModels: slices.Clone(u.AllowedModels),
 				}, keyID, nil
@@ -165,8 +168,10 @@ func (a *Authenticator) Authenticate(token string, now time.Time) (*Principal, s
 				UserID:        rec.UserID,
 				KeyID:         rec.KeyID,
 				RPMLimit:      rec.RPMLimit,
+				TPMLimit:      rec.TPMLimit,
 				MaxConcurrent: rec.MaxConcurrent,
 				AllowedModels: slices.Clone(rec.AllowedModels),
+				FromOIDC:      true,
 			}, keyID, nil
 		}
 	}

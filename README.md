@@ -6,18 +6,23 @@
 - OWASP ASVS v5.0（Level 2 / Level 3）ギャップ分析・対応表: [docs/asvs_v5_gap_analysis.md](docs/asvs_v5_gap_analysis.md)
 
 ## 主な機能
-- **HTTPS (TLS 1.2/1.3) 単体終端 & 任意 mTLS**: `SIGHUP` による証明書・設定の無停止リロード対応
-- **Microsoft Foundry マルチ形式・マルチエンドポイントルーティング**:
-  - OpenAI v1 互換形式（`/v1/chat/completions`, `/v1/responses` → `<endpoint>/openai/v1/...`）
-  - 従来 Azure OpenAI 形式（`<endpoint>/openai/deployments/{deployment}/...?api-version=...`）
-  - モデルごとのエンドポイント／API 形式切替、`GET /v1/models` ローカル応答
-- **SSE ストリーミング透過 & トークン数抽出**: バッファリングなしの即時フラッシュ、`/v1/chat/completions`（`stream_options.include_usage` 自動注入）および `/v1/responses` からの入出力トークン数抽出
-- **個人 API キー (PAT) 認証 & レート／同時実行数制御**: `fpk_<key_id>_<secret>` 形式、SHA-256 定数時間比較、有効期限・即時失効、`golang.org/x/time/rate` による RPM 制限と同時実行数上限
-- **2層分離監査ログ（改ざん検知・Fail-Closed 対応）**:
-  - 層 1: `slog` JSON（Data Plane 正常・拒否・途中切断 + Control Plane 管理操作）
+- **HTTPS (TLS 1.2/1.3) 単体終端 & 任意 mTLS**: `SIGHUP` による証明書・設定の無停止リロード対応、`foundry-proxy validate` による事前設定検証
+- **Microsoft Foundry マルチ形式・マルチデプロイメント ルーティング & フェイルオーバー**:
+  - OpenAI v1 互換形式（`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings` → `<endpoint>/openai/v1/...`）および従来 Azure OpenAI 形式（`<endpoint>/openai/deployments/{deployment}/...?api-version=...`）
+  - 複数リージョン／デプロイメントのロードバランシング（`priority` / `round_robin` / `weighted` / `least_busy`）、自動リトライ（指数バックオフ・`Retry-After` 対応）、障害デプロイメントの自動クールダウン、ユーザ認可（`allowed_models`）を厳守したモデルフォールバック（`fallback_models`）
+  - モデルエイリアス（`aliases`）、`GET /v1/models`・`GET /v1/models/{model}` ローカル応答、リクエストパラメータ統制（`drop_params` / `default_params` / `max_tokens_cap`）
+- **SSE ストリーミング透過 & トークン数抽出**: バッファリングなしの即時フラッシュ、`/v1/chat/completions`（`stream_options.include_usage=true` 強制注入による課金・TPM バイパス防止）および `/v1/responses` からの入出力・キャッシュトークン数抽出
+- **個人 API キー (PAT) 認証 & RPM / TPM / 同時実行数 / 利用限度額制御**:
+  - `fpk_<key_id>_<secret>` 形式、SHA-256 定数時間比較、有効期限・即時失効、標準 `X-RateLimit-*` / `Retry-After` ヘッダ出力
+  - `golang.org/x/time/rate` による RPM 制限・トークンバケットによる TPM 制限・同時実行数上限
+  - モデル別単価（入力・キャッシュ入力・出力 / 1M トークン）に基づくユーザ別月次／日次利用限度額（USD、超過時は `429 insufficient_quota`）、モデル別内訳、セルフサービス利用状況 API（`GET /v1/me/usage`）
+- **プリコール機微情報・PII ガードレール (DLP)**: Go RE2 線形時間正規表現（ReDoS 耐性）＋ Luhn チェックにより、秘密鍵・プロキシ PAT (`fpk_*`)・AWS/GitHub/Azure/OpenAI キー・メールアドレス・クレジットカード番号・カスタム正規表現を検出（`block` / `redact` / `audit_only`、層 2 スプールへのマスク保存対応、一致した秘密値自体はログ非出力）
+- **2層分離監査ログ（改ざん検知・Fail-Closed 対応） & Prometheus メトリクス**:
+  - 層 1: `slog` JSON（Data Plane 正常・拒否・途中切断・リトライ／フォールバック・ガードレール判定・推定コスト／月次累計 + Control Plane 管理操作・デプロイメントクールダウン遷移）
   - 層 2: 非同期／同期 gzip 圧縮本文スプール（`0700`/`0600`、`*.tmp` → `fsync` → `rename`、`.json.gz` の SHA-256 を層 1 へ記録）
   - 障害時モード: `graceful_fail_closed`（デフォルト）／`strict_fail_closed`／`fail_open`
-- **Entra ID (OIDC) セルフサービス PAT 管理 Web UI**: `github.com/coreos/go-oidc/v3` + `golang.org/x/oauth2`（PKCE・nonce・CSRF・AES-256-GCM セッション保護・ローカル JSON アトミック永続化）
+  - 任意 Prometheus `/metrics`（外部依存なし・PII ラベル除外・非ループバック／メインポート公開時は Bearer 認証強制＋IP ブルートフォース対策）
+- **Entra ID (OIDC) セルフサービス PAT 管理 Web UI**: `github.com/coreos/go-oidc/v3` + `golang.org/x/oauth2`（PKCE・nonce・CSRF・AES-256-GCM セッション保護・最小権限モデルスコープ指定・失効／期限切れ表示・当月／当日利用額およびモデル別内訳表示）
 - **Azure Managed Identity (IMDS) 認証**: System/User-Assigned MI、`Transport.Proxy = nil` 強制、キャッシュ＋単一フライト更新＋期限前プロアクティブ更新
 
 ## ビルド・テスト・脆弱性検査
@@ -47,8 +52,11 @@ Foundry プロジェクトエンドポイント（`https://<resource>.services.a
 ./foundry-proxy keygen --user alice --days 90
 ```
 
-### 2. 設定ファイルの準備
-`config.example.json` をコピーし、TLS 証明書・Foundry エンドポイント・モデルマッピング・スプール先・ユーザ設定を編集します。
+### 2. 設定ファイルの準備・事前検証
+`config.example.json` をコピーし、TLS 証明書・Foundry エンドポイント・モデルマッピング・スプール先・ユーザ設定を編集し、`validate` サブコマンドで検証します。
+```bash
+./foundry-proxy validate --config config.json
+```
 
 ### 3. 起動
 ```bash

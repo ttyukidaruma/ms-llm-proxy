@@ -29,19 +29,19 @@
 | 章 | 名称 | 適用対象 | L2 ステータス | L3 ステータス | 主な根拠／L3 ギャップ概要 |
 |---|---|---|---|---|---|
 | **V1** | Encoding and Sanitization | 一部適用 | **充足** | **充足** | `html/template` 自動エスケープ、`encoding/json`、`slog` JSON。SQL/OSコマンド実行なし |
-| **V2** | Validation and Business Logic | 適用 | **充足（改修済み）** | L3ギャップあり | PAT ラベル制御文字拒否、厳格 JSON 単一オブジェクトデコード、`/v1/models` への RPM 制限適用済み。L3 はトークン予算上限 |
+| **V2** | Validation and Business Logic | 適用 | **充足（改修済み）** | **一部 L3 充足** | PAT ラベル制御文字拒否、設定ファイル・API の厳格単一 JSON デコード、`/v1/models*`・`/v1/me/usage` 含む RPM/TPM/同時実行制限、月次・日次 USD 利用限度額、`max_tokens_cap`、および `stream_options.include_usage=true` 強制（課金バイパス防止）を実装済み |
 | **V3** | Web Frontend Security | 適用（OIDC UI） | **充足（改修済み）** | **充足（改修済み）** | HSTS、`nosniff`、`Referrer-Policy`、`X-Frame-Options`、CSP リクエスト毎 nonce 化（`'unsafe-inline'` 排除）、`__Host-` Cookie、`Origin`/`Sec-Fetch-Site` 検証を実装済み |
 | **V4** | API and Web Service | 適用 | **充足（改修済み）** | L3ギャップあり | `POST /v1/*` で `Content-Type: application/json` を強制（`415` 返却）、レスポンス `charset=utf-8` 明示済み。L3 は厳格 OpenAPI スキーマ検証 |
 | **V5** | File Handling | 限定的 | **充足** | **充足** | ユーザファイルアップロードなし。ファイルパスに外部入力を一切使用しない（ULID 生成） |
 | **V6** | Authentication | 適用 | **充足（改修済み・運用併用）** | L3ギャップあり | 認証失敗・ログイン試行に対する IP ベースレート制限（`IPRateLimiter`）実装済み。MFA は Entra ID 運用依存。L3 は IdP `amr`/`acr` 検証・ハードウェア MFA 強制 |
 | **V7** | Session Management | 適用（OIDC UI） | **充足（改修済み）** | L3ギャップあり | サーバ側セッションストア（256-bit `session_id`）、NIST SP 800-63B-4 AAL2 整合のタイムアウト文書化（V7.1.1）、アイドルタイムアウト（60 分）、絶対有効期限（24 時間）、ログアウト時サーバ側即時失効を実装済み。L3 は分散ストア・Back-Channel Logout・再認証 |
-| **V8** | Authorization | 適用 | **充足** | L3ギャップあり | モデル allowlist（デフォルト拒否）・PAT 所有者照合。L3 は Entra ID グループ／無効化同期による自動失効 |
+| **V8** | Authorization | 適用 | **充足（強化済み）** | L3ギャップあり | モデル allowlist（デフォルト拒否）・PAT 所有者照合に加え、フォールバックモデル（`fallback_models`）のユーザ認可強制、PAT 発行時の最小権限モデルスコープ絞り込み、`/v1/me/usage` の本人限定参照、`/metrics` の認証／ループバック強制を実装済み。L3 は Entra ID グループ／無効化同期による自動失効 |
 | **V9** | Self-Contained Tokens | 適用（OIDC ID Token） | **充足** | L3ギャップあり | `go-oidc/v3` による署名・JWKS・`iss`/`aud`/`exp` 検証。L3 は `auth_time`/`acr`/`amr`/`tid` 厳格検証 |
 | **V10** | OAuth and OIDC | 適用 | **充足（改修済み）** | L3ギャップあり | **`V10.5.2`: 不変 `sub` クレームによるユーザ識別**、`state` のサーバ側ワンタイム消費、IdP `?error=` 安全処理を実装済み。L3 は PAR/JAR/DPoP/Back-Channel Logout |
 | **V11** | Cryptography | 適用 | **充足（改修済み）** | L3ギャップあり | Go 標準ライブラリ `crypto/hkdf` による用途別鍵導出（ログイン state / セッション鍵分離）実装済み。L3 は FIPS 140-3・HSM/KMS 統合・無停止鍵ローテーション |
 | **V12** | Secure Communication | 適用 | **充足（改修済み）** | L3ギャップあり | 非ループバック上流/OIDC URL での `https://` 強制を実装済み。L3 は全ホップ mTLS 強制・OCSP/CRL・短命証明書自動更新 |
 | **V13** | Configuration | 適用 | **充足（改修済み）** | L3ギャップあり | systemd `LoadCredential` (`CREDENTIALS_DIRECTORY`) 読み込み対応済み。L3 は Vault/Key Vault 動的シークレット・署名済み不変イメージ |
-| **V14** | Data Protection | 適用 | **充足（改修済み）** | L3ギャップあり | 全機微エンドポイントでの `Cache-Control: no-store` 統一済み。L3 は層 2 スプール・`pats.json` の KMS エンベロープ暗号化、DLP/PII マスキング |
+| **V14** | Data Protection | 適用 | **充足（改修済み）** | 一部 L3 充足 | 全機微エンドポイントでの `Cache-Control: no-store` 統一・上流によるセキュリティヘッダ弱体化防止に加え、RE2 線形時間プリコール機微情報・PII ガードレール（`block`/`redact`/`audit_only`、層 2 スプールへのマスク保存対応）を実装済み。L3 残課題は層 2 スプール・`pats.json` の KMS エンベロープ暗号化 |
 | **V15** | Secure Coding and Architecture | 適用 | **充足（運用併用）** | L3ギャップあり | ホワイトリスト最小依存（外部 3 モジュールのみ）・`-race` テスト・原子的ファイル書込。CI での定期 `govulncheck` / SBOM は運用側で組み込み。L3 は SLSA/SBOM 署名・継続ファジング・seccomp |
 | **V16** | Security Logging and Error Handling | 適用 | **充足（改修済み）** | L3ギャップあり | OIDC 失敗・CSRF 拒否・セッション失効・PAT 失効拒否の Control Plane 監査ログ、Panic リカバリミドルウェア実装済み。L3 は暗号学的ログハッシュチェーン／署名・mTLS 直接転送 |
 | **V17** | WebRTC | 対象外 | **対象外 (N/A)** | **対象外 (N/A)** | WebRTC 未使用 |
@@ -59,9 +59,9 @@
 ### V2: Validation and Business Logic
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
 |---|---|---|---|---|
-| V2.1（入力検証・境界値） | L1/L2 | すべての入力に対する型・長さ・文字種・範囲検証 | **充足（改修済み）** | `config.go` の `DisallowUnknownFields()`、`MaxBytesReader` に加え、`proxy.go` で単一 JSON オブジェクト厳格デコード（`decodeStrictJSONObject`）、`oidcui.go` で PAT `label` の制御文字・文字数検証（`validatePATLabel`）を実装 |
-| V2.2（ビジネスロジック・悪用防止） | L2 | 業務操作に対するレート・同時実行・上限の強制 | **充足（改修済み）** | `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings` に加え、`GET /v1/models` にもユーザ別 RPM・同時実行数制限を適用（`TestASVSL2ProxyControlsAndSecurityMiddleware`） |
-| V2.2（高度な悪用検知） | L3 | 異常利用パターンの自動遮断・トークンコスト上限（日次/月次クォータ） | **L3ギャップ（将来課題）** | 現状は RPM・同時実行数のみ。トークン消費量ベースの日次/月次予算上限は未実装 |
+| V2.1（入力検証・境界値） | L1/L2 | すべての入力に対する型・長さ・文字種・範囲検証 | **充足（改修済み）** | `config.go` の `DisallowUnknownFields()`＋単一 JSON 検証、`MaxBytesReader`、`proxy.go` の厳格単一 JSON オブジェクトデコード（`decodeStrictJSONObject`）、`oidcui.go` の PAT `label` 制御文字・文字数検証（`validatePATLabel`）および `drop_params`/`default_params` 保護キー検証を実装 |
+| V2.2（ビジネスロジック・悪用防止） | L2 | 業務操作に対するレート・同時実行・上限の強制 | **充足（改修済み）** | `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings` に加え、`GET /v1/models*`・`GET /v1/me/usage` にも RPM・同時実行数制限を適用。さらにユーザ別 **TPM（Tokens Per Minute）制限**・`max_tokens_cap` を実装し、ストリーミング `/v1/chat/completions` では `stream_options.include_usage=true` を強制して課金・TPM 回避を防止 |
+| V2.2（高度な悪用検知・予算制御） | L3 | 異常利用パターンの自動遮断・トークンコスト上限（日次/月次クォータ） | **充足（改修済み）** | モデル別単価（入力・キャッシュ入力・出力 / 1M トークン）に基づくユーザ別月次／日次 USD 利用限度額（`internal/budget`・超過時 `429 insufficient_quota`）およびユーザ別 TPM 制限を実装済み |
 
 ### V3: Web Frontend Security
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
@@ -109,7 +109,7 @@
 ### V8: Authorization
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
 |---|---|---|---|---|
-| V8.2 / V8.3（サーバ側認可・IDOR 防止） | L1/L2 | デフォルト拒否、モデル単位認可、PAT 失効時の所有者一致確認 | **充足** | `Principal.AllowsModel`（空リストは全拒否）および `patstore.Revoke(userID, keyID)` で所有者強制 |
+| V8.2 / V8.3（サーバ側認可・IDOR 防止） | L1/L2 | デフォルト拒否、モデル単位認可、PAT 失効時の所有者一致確認 | **充足（強化済み）** | `Principal.AllowsModel`（空リストは全拒否）・`patstore.Revoke` 所有者強制に加え、`router.BuildPlan` でフォールバックモデルに対しても `AllowsModel` を厳格検証（権限昇格防止）、OIDC UI で PAT 発行時の最小権限モデルスコープ縮小に対応、`GET /v1/me/usage` は認証済み本人のみ返却、`/metrics` はメインポート・非ループバック公開時に Bearer 認証を必須化 |
 | V8.4（集中型動的認可・即時剥奪） | L3 | Entra ID グループ変更や退職（アカウント無効化）に伴う既存 PAT の自動失効連携 | **L3ギャップ（将来課題）** | 現在は Entra ID 無効化時に既存 PAT は手動失効または期限切れまで有効。SCIM / Graph API 連携は未実装 |
 
 ### V9: Self-Contained Tokens
@@ -148,8 +148,8 @@
 ### V14: Data Protection
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
 |---|---|---|---|---|
-| V14.2 / V14.3（機微データのキャッシュ防止・ヘッダ保護） | L2 | 認証済み・機微レスポンスへの `Cache-Control: no-store`、機微ヘッダのログ・応答からの除外 | **充足（改修済み）** | `SanitizeHeaders`・`0700`/`0600` に加え、`SecurityMiddleware` および `writeJSON` で全レスポンスに `Cache-Control: no-store` を付与 |
-| V14.1 / V14.2（保存データ暗号化・PII 保護・メモリ消去） | L3 | 層 2 スプール（`.json.gz`）および `pats.json` のアプリ層エンベロープ暗号化（KMS 連携）、プロンプト内機微情報の DLP/分類 | **L3ギャップ（将来課題）** | 現状は OS/ディスク暗号化 + `0600` 権限前提。アプリ層での保存時暗号化は未実装 |
+| V14.2 / V14.3（機微データのキャッシュ防止・ヘッダ保護） | L2 | 認証済み・機微レスポンスへの `Cache-Control: no-store`、機微ヘッダのログ・応答からの除外 | **充足（改修済み）** | `SanitizeHeaders`・`0700`/`0600`、`SecurityMiddleware`・`writeJSON` の `Cache-Control: no-store` に加え、`copyResponseHeaders` で上流からの `Set-Cookie` 注入や `Cache-Control`/HSTS 等のセキュリティヘッダ上書きを遮断。`/metrics` ラベルから PII を完全排除 |
+| V14.1 / V14.2（保存データ暗号化・PII 保護・メモリ消去） | L3 | 層 2 スプール（`.json.gz`）および `pats.json` のアプリ層エンベロープ暗号化（KMS 連携）、プロンプト内機微情報の DLP/分類 | **一部充足（L3残課題あり）** | プロンプト内機微情報・PII のプリコール DLP（`internal/guardrail`: Go RE2 線形時間正規表現＋Luhn 検証、`block`/`redact`/`audit_only`、層 2 スプールへのマスク保存対応、一致秘密値のログ非出力）を実装済み。層 2 スプール・`pats.json` のアプリ層 KMS エンベロープ暗号化は将来課題 |
 
 ### V15: Secure Coding and Architecture
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
@@ -161,7 +161,7 @@
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
 |---|---|---|---|---|
 | V16.2 / V16.4（構造化ログ・ログ改ざん検知・機微情報除外） | L2 | JSON 構造化ログ（CRLF インジェクション耐性）、トークン非出力、層 2 ファイル SHA-256 突合、Fail-Closed | **充足** | `audit.go` で実装済み |
-| V16.3（セキュリティイベント網羅） | L2 | 認証成功/失敗、認可拒否、CSRF 拒否、OIDC ログイン失敗、セッション失効、設定変更の全記録 | **充足（改修済み）** | Data Plane 拒否・Control Plane 正常系に加え、`oidc_login_failed`, `csrf_rejected`, `session_expired`, `pat_revoke_denied`, `auth_rate_limited`, `unsupported_media_type` を記録 |
+| V16.3（セキュリティイベント網羅） | L2 | 認証成功/失敗、認可拒否、CSRF 拒否、OIDC ログイン失敗、セッション失効、設定変更の全記録 | **充足（改修済み）** | Data Plane 拒否・Control Plane 正常系に加え、`oidc_login_failed`, `csrf_rejected`, `session_expired`, `pat_revoke_denied`, `auth_rate_limited`, `unsupported_media_type`, `guardrail_blocked`, `deployment_cooldown`, `deployment_recovered` を記録（ガードレール発動時はルール名のみ記録し秘密値非出力） |
 | V16.5（安全なエラーハンドリング・Panic 保護） | L1/L2 | 内部詳細やスタックトレースをクライアントに露出せず、汎用エラーを返却 | **充足（改修済み）** | `SecurityMiddleware` で panic を安全に捕捉し、`http_panic` Control Plane ログ記録＋汎用 `500` JSON を返却（`http.ErrAbortHandler` は透過） |
 | V16.4（ログの暗号学的完全性チェーン・耐改ざん転送） | L3 | 層 1 ログエントリ間の HMAC/ハッシュチェーン、プロキシから WORM/SIEM への直接 mTLS 転送 | **L3ギャップ（将来課題）** | 現状は Fluent Bit 等のローカルエージェント経由転送と層 2 ファイル単位 SHA-256 |
 

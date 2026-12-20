@@ -14,7 +14,8 @@
     "idle_timeout_sec": 120,
     "upstream_response_header_timeout_sec": 300,
     "stream_idle_timeout_sec": 300,
-    "auth_failure_rpm": 60
+    "auth_failure_rpm": 60,
+    "max_tokens_cap": 16384
   },
   "foundry": {
     "default_endpoint": "https://example-resource.openai.azure.com",
@@ -30,22 +31,77 @@
     "proxy_url": "",
     "model_mappings": {
       "gpt-5": {
-        "deployment": "foundry-gpt5-prod",
-        "api_style": "openai_v1"
+        "targets": [
+          {
+            "id": "gpt5-primary",
+            "deployment": "foundry-gpt5-prod",
+            "endpoint": "https://example-resource.openai.azure.com",
+            "api_style": "openai_v1",
+            "priority": 1,
+            "weight": 3
+          },
+          {
+            "id": "gpt5-secondary",
+            "deployment": "foundry-gpt5-eastus2",
+            "endpoint": "https://eastus2-resource.openai.azure.com",
+            "api_style": "openai_v1",
+            "priority": 2,
+            "weight": 1
+          }
+        ],
+        "fallback_models": ["gpt-4o"],
+        "aliases": ["gpt-5-latest"],
+        "drop_params": ["presence_penalty"],
+        "max_tokens_cap": 16384,
+        "input_cost_per_1m_tokens": 1.25,
+        "cached_input_cost_per_1m_tokens": 0.125,
+        "output_cost_per_1m_tokens": 10.0
       },
       "gpt-5-project": {
         "deployment": "foundry-gpt5-project",
         "endpoint": "https://example-resource.services.ai.azure.com/api/projects/my-project",
         "api_style": "openai_v1",
-        "managed_identity_resource": "https://ai.azure.com/"
+        "managed_identity_resource": "https://ai.azure.com/",
+        "input_cost_per_1m_tokens": 1.25,
+        "cached_input_cost_per_1m_tokens": 0.125,
+        "output_cost_per_1m_tokens": 10.0
       },
       "gpt-4o": {
         "deployment": "foundry-gpt4o-japaneast",
         "endpoint": "https://japaneast-resource.openai.azure.com",
         "api_style": "azure_openai_legacy",
-        "api_version": "2025-01-01-preview"
+        "api_version": "2025-01-01-preview",
+        "input_cost_per_1m_tokens": 2.5,
+        "cached_input_cost_per_1m_tokens": 1.25,
+        "output_cost_per_1m_tokens": 10.0
       }
     }
+  },
+  "router": {
+    "strategy": "priority",
+    "num_retries": 2,
+    "retry_backoff_ms": 250,
+    "max_retry_backoff_ms": 5000,
+    "allowed_fails": 2,
+    "cooldown_sec": 60
+  },
+  "guardrails": {
+    "enabled": false,
+    "action": "block",
+    "redact_in_audit": true,
+    "builtin_rules": [
+      "private_key",
+      "proxy_pat",
+      "aws_access_key",
+      "github_token",
+      "azure_connection_string",
+      "openai_api_key"
+    ]
+  },
+  "metrics": {
+    "enabled": false,
+    "listen_addr": "127.0.0.1:9090",
+    "auth_token_env": ""
   },
   "audit": {
     "enable_payload_capture": true,
@@ -56,6 +112,12 @@
     "queue_wait_timeout_sec": 5,
     "min_free_bytes": 1073741824,
     "max_consecutive_errors": 3
+  },
+  "budget": {
+    "store_path": "/var/lib/foundry-proxy/budget.json",
+    "timezone": "UTC",
+    "default_monthly_limit_usd": 50.0,
+    "default_daily_limit_usd": 0
   },
   "oidc": {
     "enabled": false,
@@ -69,15 +131,21 @@
     "pat_store_path": "/var/lib/foundry-proxy/pats.json",
     "pat_max_ttl_days": 365,
     "default_rpm_limit": 180,
+    "default_tpm_limit": 200000,
     "default_max_concurrent_requests": 16,
-    "default_allowed_models": ["gpt-5", "gpt-4o"]
+    "default_allowed_models": ["gpt-5", "gpt-4o"],
+    "default_monthly_budget_usd": 50.0,
+    "default_daily_budget_usd": 10.0
   },
   "users": [
     {
       "user_id": "alice",
       "rpm_limit": 180,
+      "tpm_limit": 200000,
       "max_concurrent_requests": 16,
       "allowed_models": ["gpt-5", "gpt-4o"],
+      "monthly_budget_usd": 100.0,
+      "daily_budget_usd": 20.0,
       "keys": [
         {
           "key_id": "k_9f2a1c4e",

@@ -1,0 +1,480 @@
+package budget
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+)
+
+const nanoUSDPerUSD = 1_000_000_000
+
+var (
+	ErrMonthlyBudgetExceeded = errors.New("monthly budget limit exceeded")
+	ErrDailyBudgetExceeded   = errors.New("daily budget limit exceeded")
+)
+
+// ModelUsage tracks per-model monthly token and spend totals for a user.
+type ModelUsage struct {
+	Model            string  `json:"model"`
+	MonthlyNanoUSD   int64   `json:"monthly_nano_usd"`
+	MonthlySpentUSD  float64 `json:"monthly_spent_usd,omitempty"`
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CachedTokens     int64   `json:"cached_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	RequestCount     int64   `json:"request_count"`
+}
+
+// UserUsage stores a user's active monthly and daily cost/token accumulators.
+type UserUsage struct {
+	UserID           string                `json:"user_id"`
+	MonthKey         string                `json:"month_key"`
+	MonthlyNanoUSD   int64                 `json:"monthly_nano_usd"`
+	DayKey           string                `json:"day_key"`
+	DailyNanoUSD     int64                 `json:"daily_nano_usd"`
+	PromptTokens     int64                 `json:"prompt_tokens"`
+	CachedTokens     int64                 `json:"cached_tokens"`
+	CompletionTokens int64                 `json:"completion_tokens"`
+	RequestCount     int64                 `json:"request_count"`
+	ByModel          map[string]ModelUsage `json:"by_model,omitempty"`
+	UpdatedAt        time.Time             `json:"updated_at"`
+}
+
+// Snapshot is an immutable view of a user's current period spend and effective limits.
+type Snapshot struct {
+	UserID           string
+	MonthKey         string
+	DayKey           string
+	Timezone         string
+	MonthlySpentUSD  float64
+	DailySpentUSD    float64
+	MonthlyLimitUSD  float64
+	DailyLimitUSD    float64
+	PromptTokens     int64
+	CachedTokens     int64
+	CompletionTokens int64
+	RequestCount     int64
+	ByModel          []ModelUsage
+}
+
+type diskFormat struct {
+	Version int         `json:"version"`
+	Users   []UserUsage `json:"users"`
+}
+
+// Tracker tracks per-user monthly and daily LLM spending with optional atomic JSON persistence.
+type Tracker struct {
+	path string
+
+	mu    sync.RWMutex
+	users map[string]*UserUsage
+}
+
+// Open initializes a Tracker. If path is empty, tracking is kept in memory only.
+// When path is non-empty, existing usage records are loaded and future updates are
+// persisted atomically with 0600 permissions.
+func Open(path string) (*Tracker, error) {
+	t := &Tracker{
+		path:  path,
+		users: make(map[string]*UserUsage),
+	}
+	if path == "" {
+		return t, nil
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create budget store dir %q: %w", dir, err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return t, nil
+		}
+		return nil, fmt.Errorf("read budget store %q: %w", path, err)
+	}
+
+	if len(data) > 0 {
+		var df diskFormat
+		if err := json.Unmarshal(data, &df); err != nil {
+			return nil, fmt.Errorf("parse budget store %q: %w", path, err)
+		}
+		for i := range df.Users {
+			u := df.Users[i]
+			if u.UserID == "" {
+				continue
+			}
+			cp := u
+			t.users[u.UserID] = &cp
+		}
+	}
+
+	return t, nil
+}
+
+// CalculateCostNanoUSD computes request cost in nano-USD (1 USD = 1e9 nano-USD).
+// If cachedInputPer1M is nil, cached prompt tokens are billed at inputPer1M.
+func CalculateCostNanoUSD(
+	promptTokens, cachedTokens, completionTokens int64,
+	inputPer1M float64,
+	cachedInputPer1M *float64,
+	outputPer1M float64,
+) int64 {
+	if promptTokens < 0 {
+		promptTokens = 0
+	}
+	if cachedTokens < 0 {
+		cachedTokens = 0
+	}
+	if cachedTokens > promptTokens {
+		cachedTokens = promptTokens
+	}
+	if completionTokens < 0 {
+		completionTokens = 0
+	}
+
+	uncachedPrompt := promptTokens - cachedTokens
+	cachedRate := inputPer1M
+	if cachedInputPer1M != nil {
+		cachedRate = *cachedInputPer1M
+	}
+
+	costUSD := (float64(uncachedPrompt)*inputPer1M +
+		float64(cachedTokens)*cachedRate +
+		float64(completionTokens)*outputPer1M) / 1_000_000.0
+	if costUSD <= 0 || math.IsNaN(costUSD) || math.IsInf(costUSD, 0) {
+		return 0
+	}
+	return USDToNanoUSD(costUSD)
+}
+
+// NanoUSDToUSD converts nano-USD to USD.
+func NanoUSDToUSD(nano int64) float64 {
+	return float64(nano) / float64(nanoUSDPerUSD)
+}
+
+// USDToNanoUSD converts USD to nano-USD, clamping negative or non-finite values to 0.
+func USDToNanoUSD(usd float64) int64 {
+	if usd <= 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
+		return 0
+	}
+	scaled := math.Round(usd * float64(nanoUSDPerUSD))
+	if scaled >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(scaled)
+}
+
+// Check verifies whether userID is within the effective monthly and daily USD limits at time now.
+// Limits <= 0 are treated as unlimited.
+func (t *Tracker) Check(userID string, now time.Time, loc *time.Location, monthlyLimitUSD, dailyLimitUSD float64) error {
+	if t == nil || (monthlyLimitUSD <= 0 && dailyLimitUSD <= 0) {
+		return nil
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	nowLocal := now.In(loc)
+	monthKey := nowLocal.Format("2006-01")
+	dayKey := nowLocal.Format("2006-01-02")
+
+	var monthlyNano, dailyNano int64
+	t.mu.RLock()
+	if u, ok := t.users[userID]; ok {
+		if u.MonthKey == monthKey {
+			monthlyNano = u.MonthlyNanoUSD
+		}
+		if u.DayKey == dayKey {
+			dailyNano = u.DailyNanoUSD
+		}
+	}
+	t.mu.RUnlock()
+
+	if monthlyLimitUSD > 0 {
+		limitNano := USDToNanoUSD(monthlyLimitUSD)
+		if monthlyNano >= limitNano {
+			return fmt.Errorf("%w: spent $%.4f / $%.2f (%s %s)",
+				ErrMonthlyBudgetExceeded, NanoUSDToUSD(monthlyNano), monthlyLimitUSD, monthKey, loc.String())
+		}
+	}
+	if dailyLimitUSD > 0 {
+		limitNano := USDToNanoUSD(dailyLimitUSD)
+		if dailyNano >= limitNano {
+			return fmt.Errorf("%w: spent $%.4f / $%.2f (%s %s)",
+				ErrDailyBudgetExceeded, NanoUSDToUSD(dailyNano), dailyLimitUSD, dayKey, loc.String())
+		}
+	}
+	return nil
+}
+
+// Record adds a completed request's token counts and cost to userID's active period totals
+// and persists the store if configured.
+func (t *Tracker) Record(
+	userID string,
+	now time.Time,
+	loc *time.Location,
+	promptTokens, cachedTokens, completionTokens, costNanoUSD int64,
+) (Snapshot, error) {
+	return t.RecordForModel(userID, "", now, loc, promptTokens, cachedTokens, completionTokens, costNanoUSD)
+}
+
+// RecordForModel adds a completed request's token counts and cost to userID's active period totals
+// and optional per-model breakdown, then persists the store if configured.
+func (t *Tracker) RecordForModel(
+	userID, model string,
+	now time.Time,
+	loc *time.Location,
+	promptTokens, cachedTokens, completionTokens, costNanoUSD int64,
+) (Snapshot, error) {
+	if t == nil || userID == "" {
+		return Snapshot{}, nil
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	nowLocal := now.In(loc)
+	monthKey := nowLocal.Format("2006-01")
+	dayKey := nowLocal.Format("2006-01-02")
+
+	if promptTokens < 0 {
+		promptTokens = 0
+	}
+	if cachedTokens < 0 {
+		cachedTokens = 0
+	}
+	if cachedTokens > promptTokens {
+		cachedTokens = promptTokens
+	}
+	if completionTokens < 0 {
+		completionTokens = 0
+	}
+	if costNanoUSD < 0 {
+		costNanoUSD = 0
+	}
+
+	// Skip persistence churn when nothing was billed or counted.
+	if costNanoUSD == 0 && promptTokens == 0 && completionTokens == 0 {
+		return t.GetSnapshot(userID, now, loc, 0, 0), nil
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	u, ok := t.users[userID]
+	if !ok {
+		u = &UserUsage{
+			UserID:   userID,
+			MonthKey: monthKey,
+			DayKey:   dayKey,
+		}
+		t.users[userID] = u
+	}
+
+	if u.MonthKey != monthKey {
+		u.MonthKey = monthKey
+		u.MonthlyNanoUSD = 0
+		u.PromptTokens = 0
+		u.CachedTokens = 0
+		u.CompletionTokens = 0
+		u.RequestCount = 0
+		u.ByModel = nil
+	}
+	if u.DayKey != dayKey {
+		u.DayKey = dayKey
+		u.DailyNanoUSD = 0
+	}
+
+	u.MonthlyNanoUSD = saturatingAdd(u.MonthlyNanoUSD, costNanoUSD)
+	u.DailyNanoUSD = saturatingAdd(u.DailyNanoUSD, costNanoUSD)
+	u.PromptTokens += promptTokens
+	u.CachedTokens += cachedTokens
+	u.CompletionTokens += completionTokens
+	u.RequestCount++
+	u.UpdatedAt = now.UTC()
+
+	if model != "" {
+		if u.ByModel == nil {
+			u.ByModel = make(map[string]ModelUsage)
+		}
+		mu := u.ByModel[model]
+		mu.Model = model
+		mu.MonthlyNanoUSD = saturatingAdd(mu.MonthlyNanoUSD, costNanoUSD)
+		mu.PromptTokens += promptTokens
+		mu.CachedTokens += cachedTokens
+		mu.CompletionTokens += completionTokens
+		mu.RequestCount++
+		u.ByModel[model] = mu
+	}
+
+	snap := Snapshot{
+		UserID:           userID,
+		MonthKey:         monthKey,
+		DayKey:           dayKey,
+		Timezone:         loc.String(),
+		MonthlySpentUSD:  NanoUSDToUSD(u.MonthlyNanoUSD),
+		DailySpentUSD:    NanoUSDToUSD(u.DailyNanoUSD),
+		PromptTokens:     u.PromptTokens,
+		CachedTokens:     u.CachedTokens,
+		CompletionTokens: u.CompletionTokens,
+		RequestCount:     u.RequestCount,
+		ByModel:          snapshotModelBreakdown(u.ByModel),
+	}
+
+	if t.path == "" {
+		return snap, nil
+	}
+	if err := t.saveLocked(); err != nil {
+		return snap, err
+	}
+	return snap, nil
+}
+
+// GetSnapshot returns the user's current period usage and limits without mutating state.
+func (t *Tracker) GetSnapshot(userID string, now time.Time, loc *time.Location, monthlyLimitUSD, dailyLimitUSD float64) Snapshot {
+	if loc == nil {
+		loc = time.UTC
+	}
+	nowLocal := now.In(loc)
+	monthKey := nowLocal.Format("2006-01")
+	dayKey := nowLocal.Format("2006-01-02")
+
+	snap := Snapshot{
+		UserID:          userID,
+		MonthKey:        monthKey,
+		DayKey:          dayKey,
+		Timezone:        loc.String(),
+		MonthlyLimitUSD: monthlyLimitUSD,
+		DailyLimitUSD:   dailyLimitUSD,
+	}
+	if t == nil || userID == "" {
+		return snap
+	}
+
+	t.mu.RLock()
+	if u, ok := t.users[userID]; ok {
+		if u.MonthKey == monthKey {
+			snap.MonthlySpentUSD = NanoUSDToUSD(u.MonthlyNanoUSD)
+			snap.PromptTokens = u.PromptTokens
+			snap.CachedTokens = u.CachedTokens
+			snap.CompletionTokens = u.CompletionTokens
+			snap.RequestCount = u.RequestCount
+			snap.ByModel = snapshotModelBreakdown(u.ByModel)
+		}
+		if u.DayKey == dayKey {
+			snap.DailySpentUSD = NanoUSDToUSD(u.DailyNanoUSD)
+		}
+	}
+	t.mu.RUnlock()
+
+	return snap
+}
+
+func (t *Tracker) saveLocked() error {
+	list := make([]UserUsage, 0, len(t.users))
+	for _, u := range t.users {
+		cp := *u
+		if len(u.ByModel) > 0 {
+			cp.ByModel = make(map[string]ModelUsage, len(u.ByModel))
+			for k, v := range u.ByModel {
+				v.MonthlySpentUSD = 0 // omit derived float on disk; stored via monthly_nano_usd
+				cp.ByModel[k] = v
+			}
+		}
+		list = append(list, cp)
+	}
+	slices.SortFunc(list, func(a, b UserUsage) int {
+		if a.UserID < b.UserID {
+			return -1
+		}
+		if a.UserID > b.UserID {
+			return 1
+		}
+		return 0
+	})
+
+	payload, err := json.MarshalIndent(diskFormat{
+		Version: 1,
+		Users:   list,
+	}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal budget store: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Errorf("generate tmp suffix: %w", err)
+	}
+	tmpPath := fmt.Sprintf("%s.tmp.%s", t.path, hex.EncodeToString(suffix[:]))
+
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("open temp budget store: %w", err)
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("write temp budget store: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("sync temp budget store: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp budget store: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod temp budget store: %w", err)
+	}
+	if err := os.Rename(tmpPath, t.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename budget store: %w", err)
+	}
+	return nil
+}
+
+func snapshotModelBreakdown(byModel map[string]ModelUsage) []ModelUsage {
+	if len(byModel) == 0 {
+		return nil
+	}
+	out := make([]ModelUsage, 0, len(byModel))
+	for name, mu := range byModel {
+		mu.Model = name
+		mu.MonthlySpentUSD = NanoUSDToUSD(mu.MonthlyNanoUSD)
+		out = append(out, mu)
+	}
+	slices.SortFunc(out, func(a, b ModelUsage) int {
+		if a.MonthlyNanoUSD > b.MonthlyNanoUSD {
+			return -1
+		}
+		if a.MonthlyNanoUSD < b.MonthlyNanoUSD {
+			return 1
+		}
+		if a.Model < b.Model {
+			return -1
+		}
+		if a.Model > b.Model {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+func saturatingAdd(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}

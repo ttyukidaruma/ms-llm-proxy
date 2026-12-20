@@ -23,6 +23,7 @@ import (
 
 	"ms-llm-proxy/internal/audit"
 	"ms-llm-proxy/internal/auth"
+	"ms-llm-proxy/internal/budget"
 	"ms-llm-proxy/internal/config"
 	"ms-llm-proxy/internal/foundry"
 	"ms-llm-proxy/internal/ratelimit"
@@ -554,6 +555,250 @@ func TestProxyFailClosedRateLimitAndTruncation(t *testing.T) {
 	logs := logBuf.String()
 	logMu.Unlock()
 	for _, want := range []string{`"response_truncated":true`, `"outcome":"rate_limited"`, `"outcome":"audit_blocked"`} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %s in audit logs:\n%s", want, logs)
+		}
+	}
+}
+
+func TestExtractUsageDetailsCachedTokens(t *testing.T) {
+	chatJSON := []byte(`{"id":"1","usage":{"prompt_tokens":1000,"completion_tokens":200,"prompt_tokens_details":{"cached_tokens":600}}}`)
+	u1 := ExtractUsageDetails("application/json", chatJSON)
+	if u1.PromptTokens != 1000 || u1.CachedTokens != 600 || u1.CompletionTokens != 200 {
+		t.Fatalf("unexpected chat usage details: %+v", u1)
+	}
+
+	respSSE := []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":800,\"output_tokens\":150,\"input_tokens_details\":{\"cached_tokens\":300}}}}\n\n")
+	u2 := ExtractUsageDetails("text/event-stream", respSSE)
+	if u2.PromptTokens != 800 || u2.CachedTokens != 300 || u2.CompletionTokens != 150 {
+		t.Fatalf("unexpected responses SSE usage details: %+v", u2)
+	}
+}
+
+func TestPerUserBudgetEnforcementRolloverAndReload(t *testing.T) {
+	t.Setenv("TEST_BUDGET_FOUNDRY_KEY", "budget-foundry-key")
+
+	// Each upstream call consumes 500,000 prompt tokens (250,000 cached) + 50,000 completion tokens.
+	// Pricing: input=$2.00/1M, cached=$0.40/1M, output=$8.00/1M
+	// Cost per call = (250k*2 + 250k*0.4 + 50k*8)/1M = (0.50 + 0.10 + 0.40) = $1.00
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{
+			"id": "chat-budget",
+			"choices": [{"message": {"content": "ok"}}],
+			"usage": {
+				"prompt_tokens": 500000,
+				"completion_tokens": 50000,
+				"prompt_tokens_details": {"cached_tokens": 250000}
+			}
+		}`))
+	}))
+	defer upstream.Close()
+
+	aliceTok, aliceKeyID, aliceSHA, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobTok, bobKeyID, bobSHA, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cachedRate := 0.40
+	aliceMonthly := 2.00
+	aliceDaily := 1.00
+	bobMonthly := 5.00
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	setTime := func(ts time.Time) {
+		clockMu.Lock()
+		curTime = ts
+		clockMu.Unlock()
+	}
+
+	makeCfg := func(aMonth, aDay float64) *config.Config {
+		am, ad := aMonth, aDay
+		bm := bobMonthly
+		cr := cachedRate
+		return &config.Config{
+			Server: config.ServerConfig{
+				ListenAddr:                       "127.0.0.1:0",
+				MaxRequestBytes:                  10 * 1024 * 1024,
+				MaxResponseCaptureBytes:          20 * 1024 * 1024,
+				UpstreamResponseHeaderTimeoutSec: 10,
+				StreamIdleTimeoutSec:             10,
+			},
+			Foundry: config.FoundryConfig{
+				DefaultEndpoint: upstream.URL,
+				DefaultAPIStyle: config.APIStyleOpenAIV1,
+				Auth: config.FoundryAuthConfig{
+					Mode:      config.FoundryAuthModeAPIKey,
+					APIKeyEnv: "TEST_BUDGET_FOUNDRY_KEY",
+				},
+				ModelMappings: map[string]config.ModelMapping{
+					"gpt-5": {
+						Deployment:            "foundry-gpt5",
+						InputCostPer1MTokens:  2.00,
+						CachedInputCostPer1M:  &cr,
+						OutputCostPer1MTokens: 8.00,
+					},
+				},
+			},
+			Audit: config.AuditConfig{
+				EnablePayloadCapture: false,
+				FailureMode:          config.FailureModeGracefulFailClosed,
+			},
+			Budget: config.BudgetConfig{
+				Timezone: "UTC",
+			},
+			Users: []config.UserConfig{
+				{
+					UserID:                "alice",
+					RPMLimit:              100,
+					MaxConcurrentRequests: 10,
+					AllowedModels:         []string{"gpt-5"},
+					MonthlyBudgetUSD:      &am,
+					DailyBudgetUSD:        &ad,
+					Keys: []config.KeyConfig{{
+						KeyID:           aliceKeyID,
+						APIKeySHA256:    aliceSHA,
+						ParsedExpiresAt: time.Date(2028, 1, 1, 0, 0, 0, 0, time.UTC),
+					}},
+				},
+				{
+					UserID:                "bob",
+					RPMLimit:              100,
+					MaxConcurrentRequests: 10,
+					AllowedModels:         []string{"gpt-5"},
+					MonthlyBudgetUSD:      &bm,
+					Keys: []config.KeyConfig{{
+						KeyID:           bobKeyID,
+						APIKeySHA256:    bobSHA,
+						ParsedExpiresAt: time.Date(2028, 1, 1, 0, 0, 0, 0, time.UTC),
+					}},
+				},
+			},
+		}
+	}
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	al, err := audit.New(config.AuditConfig{EnablePayloadCapture: false}, slog.New(slog.NewJSONHandler(&syncWriter{mu: &logMu, w: &logBuf}, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer al.Shutdown(context.Background())
+
+	budgetPath := filepath.Join(t.TempDir(), "budget.json")
+	tracker, err := budget.Open(budgetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	holder := config.NewHolder(makeCfg(aliceMonthly, aliceDaily))
+	fAuth, err := foundry.NewAuthProvider(holder.Get().Foundry.Auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(
+		holder,
+		auth.NewAuthenticator(holder, nil),
+		ratelimit.New(),
+		al,
+		fAuth,
+		WithBudgetTracker(tracker),
+		WithNowFunc(nowFn),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	sendChat := func(tok string) (int, map[string]any) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST chat: %v", err)
+		}
+		defer resp.Body.Close()
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		return resp.StatusCode, body
+	}
+
+	// 1. Alice call #1 on Dec 30 -> succeeds ($1.00 spent today, $1.00 spent this month)
+	if status, _ := sendChat(aliceTok); status != http.StatusOK {
+		t.Fatalf("expected 200 for alice call #1, got %d", status)
+	}
+
+	// 2. Alice call #2 on Dec 30 -> blocked by daily limit ($1.00 / $1.00) with 429 + insufficient_quota
+	status, body := sendChat(aliceTok)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on daily budget exceeded, got %d", status)
+	}
+	errObj, _ := body["error"].(map[string]any)
+	if errObj["type"] != "insufficient_quota" || !strings.Contains(fmt.Sprint(errObj["message"]), "Daily") {
+		t.Fatalf("unexpected error payload on daily budget exceeded: %+v", body)
+	}
+
+	// 3. Bob is unaffected by Alice's budget limit
+	if status, _ := sendChat(bobTok); status != http.StatusOK {
+		t.Fatalf("expected 200 for bob while alice is over budget, got %d", status)
+	}
+
+	// 4. Advance to Dec 31 -> Alice's daily limit resets; call #3 succeeds ($1.00 today, $2.00 monthly)
+	setTime(time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC))
+	if status, _ := sendChat(aliceTok); status != http.StatusOK {
+		t.Fatalf("expected 200 for alice after daily rollover, got %d", status)
+	}
+
+	// 5. Alice call #4 on Dec 31 -> blocked by monthly limit ($2.00 / $2.00)
+	status, body = sendChat(aliceTok)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on monthly budget exceeded, got %d", status)
+	}
+	errObj, _ = body["error"].(map[string]any)
+	if errObj["type"] != "insufficient_quota" || !strings.Contains(fmt.Sprint(errObj["message"]), "Monthly") {
+		t.Fatalf("unexpected error payload on monthly budget exceeded: %+v", body)
+	}
+
+	// 6. Hot-reload config increasing Alice's monthly & daily budgets -> immediately unblocked
+	holder.Store(makeCfg(5.00, 3.00))
+	if status, _ := sendChat(aliceTok); status != http.StatusOK {
+		t.Fatalf("expected 200 for alice after hot-reload budget increase, got %d", status)
+	}
+
+	// 7. Advance to next month (Jan 1, 2027) -> monthly total resets cleanly
+	setTime(time.Date(2027, 1, 1, 0, 1, 0, 0, time.UTC))
+	holder.Store(makeCfg(1.00, 1.00))
+	if status, _ := sendChat(aliceTok); status != http.StatusOK {
+		t.Fatalf("expected 200 for alice after monthly rollover, got %d", status)
+	}
+
+	// 8. Verify Layer 1 audit log contains estimated_cost_usd, cached_prompt_tokens, monthly_spent_usd, and budget_exceeded
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	for _, want := range []string{
+		`"outcome":"budget_exceeded"`,
+		`"cached_prompt_tokens":250000`,
+		`"estimated_cost_usd":1`,
+		`"monthly_spent_usd":2`,
+	} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("expected %s in audit logs:\n%s", want, logs)
 		}

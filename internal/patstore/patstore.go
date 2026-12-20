@@ -25,6 +25,7 @@ type Record struct {
 	Revoked       bool       `json:"revoked"`
 	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
 	RPMLimit      int        `json:"rpm_limit"`
+	TPMLimit      int        `json:"tpm_limit,omitempty"`
 	MaxConcurrent int        `json:"max_concurrent_requests"`
 	AllowedModels []string   `json:"allowed_models"`
 }
