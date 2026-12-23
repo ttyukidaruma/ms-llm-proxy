@@ -2,10 +2,10 @@
 #
 # Required setup:
 # 1. Create a Fine-grained Personal Access Token (PAT) scoped ONLY to this repository
-#    with Repository permissions:
-#    - "Pull requests: Read and write" (list PRs, inspect reviews, post @coderabbitai review)
-#    - "Checks: Read-only" (inspect CodeRabbit CheckRun status/timestamps)
-#    (GitHub automatically grants "Metadata: Read-only".)
+#    with Repository permission:
+#    - "Pull requests: Read and write" (list PRs, inspect reviews/comments, post @coderabbitai review)
+#    (GitHub automatically grants "Metadata: Read-only". Note that Fine-grained PATs do not
+#    offer a "Checks" permission, so CheckRun lookups use GITHUB_TOKEN with `checks: read`.)
 #    Note: Posting with GITHUB_TOKEN (github-actions[bot]) may be ignored by CodeRabbit;
 #    a user PAT is required so CodeRabbit accepts the @coderabbitai review command.
 # 2. Register the token as a repository Actions secret named:
@@ -14,8 +14,8 @@
 # Security notes:
 # - Triggered ONLY on schedule and manual workflow_dispatch (never on pull_request/push).
 # - Uses no third-party actions and requires no repository checkout.
-# - Drops all default GITHUB_TOKEN permissions (permissions: {}).
-# - Passes inputs via environment variables and passes the token via curl stdin (-K -).
+# - Grants GITHUB_TOKEN only `checks: read` (no write permissions).
+# - Passes inputs via environment variables and passes tokens via curl stdin (-K -).
 name: CodeRabbit Auto Review
 
 on:
@@ -41,7 +41,8 @@ on:
         type: boolean
         default: false
 
-permissions: {}
+permissions:
+  checks: read
 
 concurrency:
   group: coderabbit-auto-review
@@ -54,6 +55,7 @@ jobs:
     timeout-minutes: 5
     env:
       CODERABBIT_TRIGGER_TOKEN: ${{ secrets.CODERABBIT_TRIGGER_TOKEN }}
+      GITHUB_CHECKS_TOKEN: ${{ github.token }}
       TARGET_REPOSITORY: ${{ github.repository }}
       COOLDOWN_MINUTES: "61"
       INPUT_PR_NUMBER: ${{ inputs.pr_number }}
@@ -83,11 +85,14 @@ jobs:
           リポジトリ Secret \`CODERABBIT_TRIGGER_TOKEN\` が設定されていません。
 
           ### 対応手順
-          1. GitHub の **Settings → Developer settings → Personal access tokens → Fine-grained tokens** で対象リポジトリを \`${TARGET_REPOSITORY}\` のみに限定し、以下の Repository permissions を付与した PAT を作成してください。
-             - \`Pull requests\`: **Read and write**
-             - \`Checks\`: **Read-only**
+          1. GitHub の **Settings → Developer settings → Personal access tokens → Fine-grained tokens** で対象リポジトリを \`${TARGET_REPOSITORY}\` のみに限定し、Repository permissions の \`Pull requests: Read and write\` を付与した PAT を作成してください（\`Metadata: Read-only\` は自動で付与されます）。
           2. リポジトリの **Settings → Secrets and variables → Actions**（${secrets_url}）に \`CODERABBIT_TRIGGER_TOKEN\` として登録してください。
           EOF
+            exit 1
+          fi
+
+          if [[ -z "${GITHUB_CHECKS_TOKEN:-}" ]]; then
+            echo "::error::GITHUB_CHECKS_TOKEN (github.token) is not available."
             exit 1
           fi
 
@@ -105,18 +110,20 @@ jobs:
           trap 'rm -rf "${tmp_dir}"' EXIT
 
           # Perform a GitHub REST API request passing the Bearer token over stdin.
-          # Usage: github_api <METHOD> <PATH_AND_QUERY> <OUT_FILE> [JSON_BODY]
-          github_api() {
-            local method="$1"
-            local path="$2"
-            local out_file="$3"
-            local payload="${4:-}"
+          # Usage: _github_api_request <TOKEN> <TOKEN_KIND> <METHOD> <PATH_AND_QUERY> <OUT_FILE> [JSON_BODY]
+          _github_api_request() {
+            local token="$1"
+            local token_kind="$2"
+            local method="$3"
+            local path="$4"
+            local out_file="$5"
+            local payload="${6:-}"
             local url="${api_base}${path}"
             local http_code
 
             if [[ -n "${payload}" ]]; then
               http_code="$(
-                printf 'header = "Authorization: Bearer %s"\n' "${CODERABBIT_TRIGGER_TOKEN}" | \
+                printf 'header = "Authorization: Bearer %s"\n' "${token}" | \
                   curl -sS --max-time 30 \
                     -K - \
                     -X "${method}" \
@@ -130,7 +137,7 @@ jobs:
               )"
             else
               http_code="$(
-                printf 'header = "Authorization: Bearer %s"\n' "${CODERABBIT_TRIGGER_TOKEN}" | \
+                printf 'header = "Authorization: Bearer %s"\n' "${token}" | \
                   curl -sS --max-time 30 \
                     -K - \
                     -X "${method}" \
@@ -142,40 +149,52 @@ jobs:
               )"
             fi
 
+            local expected_ok="false"
             if [[ "${method}" == "POST" ]]; then
-              if [[ "${http_code}" != "201" && "${http_code}" != "200" ]]; then
-                local api_msg
-                api_msg="$(jq -r '.message // "unknown error"' "${out_file}" 2>/dev/null || echo "unparseable response")"
-                echo "::error::GitHub API ${method} ${path} failed (HTTP ${http_code}): ${api_msg}"
-                write_summary <<EOF
+              if [[ "${http_code}" == "201" || "${http_code}" == "200" ]]; then
+                expected_ok="true"
+              fi
+            elif [[ "${http_code}" == "200" ]]; then
+              expected_ok="true"
+            fi
+
+            if [[ "${expected_ok}" != "true" ]]; then
+              local api_msg hint
+              api_msg="$(jq -r '.message // "unknown error"' "${out_file}" 2>/dev/null || echo "unparseable response")"
+              if [[ "${token_kind}" == "checks" ]]; then
+                hint="ワークフローの \`permissions.checks: read\` 設定を確認してください。"
+              else
+                hint="\`CODERABBIT_TRIGGER_TOKEN\` の有効期限切れ、無効化、または権限不足（\`Pull requests: Read and write\` が必要）。"
+              fi
+              echo "::error::GitHub API ${method} ${path} failed (HTTP ${http_code}): ${api_msg}"
+              write_summary <<EOF
           ## ❌ CodeRabbit 自動レビュー失敗（API エラー: HTTP ${http_code}）
 
           - **エンドポイント**: \`${method} ${path}\`
           - **API メッセージ**: \`${api_msg}\`
-          - **考えられる原因**: \`CODERABBIT_TRIGGER_TOKEN\` の有効期限切れ、無効化、または権限不足（\`Pull requests: Read and write\`、\`Checks: Read-only\` が必要）。
+          - **考えられる原因**: ${hint}
           EOF
-                exit 1
-              fi
-            else
-              if [[ "${http_code}" != "200" ]]; then
-                local api_msg
-                api_msg="$(jq -r '.message // "unknown error"' "${out_file}" 2>/dev/null || echo "unparseable response")"
-                echo "::error::GitHub API ${method} ${path} failed (HTTP ${http_code}): ${api_msg}"
-                write_summary <<EOF
-          ## ❌ CodeRabbit 自動レビュー失敗（API エラー: HTTP ${http_code}）
-
-          - **エンドポイント**: \`${method} ${path}\`
-          - **API メッセージ**: \`${api_msg}\`
-          - **考えられる原因**: \`CODERABBIT_TRIGGER_TOKEN\` の有効期限切れ、無効化、または権限不足（\`Pull requests: Read and write\`、\`Checks: Read-only\` が必要）。
-          EOF
-                exit 1
-              fi
+              exit 1
             fi
 
             if ! jq -e . "${out_file}" >/dev/null 2>&1; then
               echo "::error::GitHub API ${method} ${path} returned invalid JSON."
               exit 1
             fi
+          }
+
+          github_api() {
+            local method="$1"
+            local path="$2"
+            local out_file="$3"
+            local payload="${4:-}"
+            _github_api_request "${CODERABBIT_TRIGGER_TOKEN}" "pat" "${method}" "${path}" "${out_file}" "${payload}"
+          }
+
+          github_checks_api() {
+            local path="$1"
+            local out_file="$2"
+            _github_api_request "${GITHUB_CHECKS_TOKEN}" "checks" GET "${path}" "${out_file}"
           }
 
           # Fetch up to 10 pages (1000 items) of a paginated JSON array endpoint.
@@ -252,7 +271,7 @@ jobs:
             local checks_file="${tmp_dir}/checks_${pr_num}.json"
             local reviews_file="${tmp_dir}/reviews_${pr_num}.json"
 
-            github_api GET "/repos/${TARGET_REPOSITORY}/commits/${head_sha}/check-runs?check_name=CodeRabbit&per_page=100" "${checks_file}"
+            github_checks_api "/repos/${TARGET_REPOSITORY}/commits/${head_sha}/check-runs?check_name=CodeRabbit&per_page=100" "${checks_file}"
             github_api_get_array "/repos/${TARGET_REPOSITORY}/pulls/${pr_num}/reviews" "${reviews_file}"
 
             local in_prog
@@ -328,7 +347,7 @@ jobs:
             reviews_file="${tmp_dir}/reviews_${pr_num}.json"
             comments_file="${tmp_dir}/comments_${pr_num}.json"
 
-            github_api GET "/repos/${TARGET_REPOSITORY}/commits/${pr_sha}/check-runs?check_name=CodeRabbit&per_page=100" "${checks_file}"
+            github_checks_api "/repos/${TARGET_REPOSITORY}/commits/${pr_sha}/check-runs?check_name=CodeRabbit&per_page=100" "${checks_file}"
             github_api_get_array "/repos/${TARGET_REPOSITORY}/pulls/${pr_num}/reviews" "${reviews_file}"
             github_api_get_array "/repos/${TARGET_REPOSITORY}/issues/${pr_num}/comments" "${comments_file}"
 
