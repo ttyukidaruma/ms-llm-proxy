@@ -165,6 +165,150 @@ func (s *Store) ListByUser(userID string) []Record {
 	return out
 }
 
+// Reload reloads the PAT store from disk, replacing the in-memory index atomically.
+// If reading or parsing fails, the previous in-memory records remain intact.
+func (s *Store) Reload() error {
+	if s == nil || s.path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read patstore %q: %w", s.path, err)
+	}
+	next := make(map[string]Record)
+	if len(data) > 0 {
+		var df diskFormat
+		if err := json.Unmarshal(data, &df); err != nil {
+			return fmt.Errorf("parse patstore %q: %w", s.path, err)
+		}
+		for _, rec := range df.Records {
+			next[rec.KeyID] = cloneRecord(rec)
+		}
+	}
+	s.mu.Lock()
+	s.byKeyID = next
+	s.mu.Unlock()
+	return nil
+}
+
+// ListAll returns all persisted PAT records sorted newest first.
+func (s *Store) ListAll() []Record {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]Record, 0, len(s.byKeyID))
+	for _, rec := range s.byKeyID {
+		out = append(out, cloneRecord(rec))
+	}
+	slices.SortFunc(out, func(a, b Record) int {
+		if a.CreatedAt.After(b.CreatedAt) {
+			return -1
+		}
+		if a.CreatedAt.Before(b.CreatedAt) {
+			return 1
+		}
+		if a.KeyID < b.KeyID {
+			return -1
+		}
+		if a.KeyID > b.KeyID {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+// RevokeByKeyID administratively revokes a PAT by keyID regardless of owner.
+// Returns (true, nil) if found and revoked (or already revoked), (false, nil) if not found.
+func (s *Store) RevokeByKeyID(keyID string, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.byKeyID[keyID]
+	if !ok {
+		return false, nil
+	}
+	if rec.Revoked {
+		return true, nil
+	}
+	prev := rec
+	ts := now.UTC()
+	rec.Revoked = true
+	rec.RevokedAt = &ts
+	s.byKeyID[keyID] = rec
+	if err := s.saveLocked(); err != nil {
+		s.byKeyID[keyID] = prev
+		return false, err
+	}
+	return true, nil
+}
+
+// RevokeByUser administratively revokes all active (non-revoked, non-expired) PATs for userID.
+func (s *Store) RevokeByUser(userID string, now time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ts := now.UTC()
+	prevs := make(map[string]Record)
+	for keyID, rec := range s.byKeyID {
+		if rec.UserID != userID || rec.Revoked {
+			continue
+		}
+		if !rec.ExpiresAt.IsZero() && !ts.Before(rec.ExpiresAt) {
+			continue
+		}
+		prevs[keyID] = rec
+		rec.Revoked = true
+		t := ts
+		rec.RevokedAt = &t
+		s.byKeyID[keyID] = rec
+	}
+	if len(prevs) == 0 {
+		return 0, nil
+	}
+	if err := s.saveLocked(); err != nil {
+		for keyID, prev := range prevs {
+			s.byKeyID[keyID] = prev
+		}
+		return 0, err
+	}
+	return len(prevs), nil
+}
+
+// Prune removes revoked or expired PAT records whose revocation/expiration timestamp is strictly before olderThan.
+func (s *Store) Prune(olderThan time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutoff := olderThan.UTC()
+	removed := make(map[string]Record)
+	for keyID, rec := range s.byKeyID {
+		shouldPrune := false
+		if rec.Revoked && rec.RevokedAt != nil && rec.RevokedAt.Before(cutoff) {
+			shouldPrune = true
+		} else if !rec.ExpiresAt.IsZero() && rec.ExpiresAt.Before(cutoff) {
+			shouldPrune = true
+		}
+		if shouldPrune {
+			removed[keyID] = rec
+			delete(s.byKeyID, keyID)
+		}
+	}
+	if len(removed) == 0 {
+		return 0, nil
+	}
+	if err := s.saveLocked(); err != nil {
+		for keyID, rec := range removed {
+			s.byKeyID[keyID] = rec
+		}
+		return 0, err
+	}
+	return len(removed), nil
+}
+
 func (s *Store) saveLocked() error {
 	recs := make([]Record, 0, len(s.byKeyID))
 	for _, rec := range s.byKeyID {

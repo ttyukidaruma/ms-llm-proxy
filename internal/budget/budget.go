@@ -377,6 +377,112 @@ func (t *Tracker) GetSnapshot(userID string, now time.Time, loc *time.Location, 
 	return snap
 }
 
+// ListAll returns current-period snapshots for all tracked users, sorted by user_id.
+func (t *Tracker) ListAll(now time.Time, loc *time.Location) []Snapshot {
+	if t == nil {
+		return nil
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	nowLocal := now.In(loc)
+	monthKey := nowLocal.Format("2006-01")
+	dayKey := nowLocal.Format("2006-01-02")
+
+	t.mu.RLock()
+	out := make([]Snapshot, 0, len(t.users))
+	for _, u := range t.users {
+		snap := Snapshot{
+			UserID:   u.UserID,
+			MonthKey: monthKey,
+			DayKey:   dayKey,
+			Timezone: loc.String(),
+		}
+		if u.MonthKey == monthKey {
+			snap.MonthlySpentUSD = NanoUSDToUSD(u.MonthlyNanoUSD)
+			snap.PromptTokens = u.PromptTokens
+			snap.CachedTokens = u.CachedTokens
+			snap.CompletionTokens = u.CompletionTokens
+			snap.RequestCount = u.RequestCount
+			snap.ByModel = snapshotModelBreakdown(u.ByModel)
+		}
+		if u.DayKey == dayKey {
+			snap.DailySpentUSD = NanoUSDToUSD(u.DailyNanoUSD)
+		}
+		out = append(out, snap)
+	}
+	t.mu.RUnlock()
+
+	slices.SortFunc(out, func(a, b Snapshot) int {
+		if a.UserID < b.UserID {
+			return -1
+		}
+		if a.UserID > b.UserID {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+// ResetUser resets a user's spend accumulator for period ("daily", "monthly", or "all")
+// and persists the change atomically if backed by disk.
+func (t *Tracker) ResetUser(userID, period string) (bool, error) {
+	if t == nil || userID == "" {
+		return false, nil
+	}
+	switch period {
+	case "daily", "monthly", "all":
+	default:
+		return false, fmt.Errorf("invalid reset period %q (must be daily, monthly, or all)", period)
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	u, ok := t.users[userID]
+	if !ok {
+		return false, nil
+	}
+	prev := *u
+	if len(u.ByModel) > 0 {
+		prev.ByModel = make(map[string]ModelUsage, len(u.ByModel))
+		for k, v := range u.ByModel {
+			prev.ByModel[k] = v
+		}
+	}
+
+	switch period {
+	case "daily":
+		u.DailyNanoUSD = 0
+	case "monthly":
+		u.MonthlyNanoUSD = 0
+		u.PromptTokens = 0
+		u.CachedTokens = 0
+		u.CompletionTokens = 0
+		u.RequestCount = 0
+		u.ByModel = nil
+	case "all":
+		u.DailyNanoUSD = 0
+		u.MonthlyNanoUSD = 0
+		u.PromptTokens = 0
+		u.CachedTokens = 0
+		u.CompletionTokens = 0
+		u.RequestCount = 0
+		u.ByModel = nil
+	}
+	u.UpdatedAt = time.Now().UTC()
+
+	if t.path == "" {
+		return true, nil
+	}
+	if err := t.saveLocked(); err != nil {
+		*u = prev
+		return false, err
+	}
+	return true, nil
+}
+
 func (t *Tracker) saveLocked() error {
 	list := make([]UserUsage, 0, len(t.users))
 	for _, u := range t.users {
