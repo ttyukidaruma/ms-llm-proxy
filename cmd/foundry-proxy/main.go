@@ -29,6 +29,13 @@ import (
 	"ms-llm-proxy/internal/tlsutil"
 )
 
+// Build metadata injected via -ldflags at build time.
+var (
+	Version   = "dev"
+	Commit    = "none"
+	BuildDate = "unknown"
+)
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -49,6 +56,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runKeygen(args[1:], stdout, stderr)
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
+	case "pat":
+		return runPAT(args[1:], stdout, stderr)
+	case "budget":
+		return runBudget(args[1:], stdout, stderr)
+	case "healthcheck":
+		return runHealthcheck(args[1:], stdout, stderr)
+	case "version":
+		return runVersion(stdout)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
@@ -61,20 +76,30 @@ func run(args []string, stdout, stderr io.Writer) error {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  foundry-proxy serve --config <config.json>")
-	fmt.Fprintln(w, "  foundry-proxy validate --config <config.json>")
+	fmt.Fprintln(w, "  foundry-proxy validate --config <config.json> [--check-runtime]")
 	fmt.Fprintln(w, "  foundry-proxy keygen --user <user_id> --days <valid_days>")
+	fmt.Fprintln(w, "  foundry-proxy pat <list|revoke|revoke-user|prune> --store <pats.json> [flags]")
+	fmt.Fprintln(w, "  foundry-proxy budget <list|reset> --store <budget.json> [flags]")
+	fmt.Fprintln(w, "  foundry-proxy healthcheck --url <https://127.0.0.1:8443/readyz> [--ca-file <ca.pem>] [--timeout 5s]")
+	fmt.Fprintln(w, "  foundry-proxy version")
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "config.json", "Path to JSON configuration file")
+	checkRuntime := fs.Bool("check-runtime", false, "Also verify TLS cert/key files, CA bundles, and required secrets")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
+	}
+	if *checkRuntime {
+		if err := verifyRuntimeReadiness(cfg); err != nil {
+			return fmt.Errorf("runtime check failed: %w", err)
+		}
 	}
 	fmt.Fprintf(stdout, "config valid: listen_addr=%s tls=%v models=%d users=%d router_strategy=%s guardrails=%v metrics=%v\n",
 		cfg.Server.ListenAddr,
@@ -283,10 +308,10 @@ func runServe(args []string, stdout io.Writer) error {
 	}
 
 	auditLogger.LogControl(slog.LevelInfo, "server_start", "system", "", "success",
-		fmt.Sprintf("listen_addr=%s tls=%v failure_mode=%s metrics=%v guardrails=%v",
-			cfg.Server.ListenAddr, cfg.Server.TLS.Enabled, cfg.Audit.FailureMode, cfg.Metrics.Enabled, cfg.Guardrails.Enabled))
+		fmt.Sprintf("version=%s listen_addr=%s tls=%v failure_mode=%s metrics=%v guardrails=%v",
+			Version, cfg.Server.ListenAddr, cfg.Server.TLS.Enabled, cfg.Audit.FailureMode, cfg.Metrics.Enabled, cfg.Guardrails.Enabled))
 
-	// Watch SIGHUP for zero-downtime config and TLS certificate reload.
+	// Watch SIGHUP for zero-downtime config, PAT store, and TLS certificate reload.
 	sighupCh := make(chan os.Signal, 1)
 	signal.Notify(sighupCh, syscall.SIGHUP)
 	stopReload := make(chan struct{})
@@ -294,7 +319,7 @@ func runServe(args []string, stdout io.Writer) error {
 		for {
 			select {
 			case <-sighupCh:
-				reloadAll(*configPath, cfgHolder, certReloader, auditLogger)
+				reloadAll(*configPath, cfgHolder, store, certReloader, auditLogger)
 			case <-stopReload:
 				return
 			}
@@ -345,13 +370,21 @@ func runServe(args []string, stdout io.Writer) error {
 	return serveErr
 }
 
-func reloadAll(configPath string, holder *config.Holder, certReloader *tlsutil.CertReloader, auditLogger *audit.Logger) {
+func reloadAll(configPath string, holder *config.Holder, store *patstore.Store, certReloader *tlsutil.CertReloader, auditLogger *audit.Logger) {
 	newCfg, err := config.Load(configPath)
 	if err != nil {
 		auditLogger.LogControl(slog.LevelError, "config_reload", "system", "", "failed", err.Error())
 	} else {
 		holder.Store(newCfg)
 		auditLogger.LogControl(slog.LevelInfo, "config_reload", "system", "", "success", fmt.Sprintf("users=%d models=%d", len(newCfg.Users), len(newCfg.Foundry.ModelMappings)))
+	}
+
+	if store != nil {
+		if err := store.Reload(); err != nil {
+			auditLogger.LogControl(slog.LevelError, "patstore_reload", "system", "", "failed", err.Error())
+		} else {
+			auditLogger.LogControl(slog.LevelInfo, "patstore_reload", "system", "", "success", "")
+		}
 	}
 
 	if certReloader != nil {
