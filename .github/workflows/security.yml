@@ -12,6 +12,7 @@ on:
       - go.sum
       - .golangci.yml
       - .github/workflows/security.yml
+      - '**/*fuzz_test.go'
   push:
     branches:
       - main
@@ -20,6 +21,7 @@ on:
       - go.sum
       - .golangci.yml
       - .github/workflows/security.yml
+      - '**/*fuzz_test.go'
   workflow_dispatch:
 
 permissions:
@@ -76,3 +78,32 @@ jobs:
         with:
           version: v2.16
           args: --default=none --enable=gosec
+
+  fuzz:
+    name: Fuzz Smoke Tests (ASVS V15)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run time-bounded Go native fuzz targets
+        run: |
+          go test -run=^$ -fuzz=^FuzzParseToken$ -fuzztime=3s ./internal/auth
+          go test -run=^$ -fuzz=^FuzzExtractBearer$ -fuzztime=3s ./internal/auth
+          go test -run=^$ -fuzz=^FuzzParseConfig$ -fuzztime=3s ./internal/config
+          go test -run=^$ -fuzz=^FuzzInspectRequestAndLuhn$ -fuzztime=3s ./internal/guardrail
+          go test -run=^$ -fuzz=^FuzzExtractUsageDetails$ -fuzztime=3s ./internal/proxy
+          go test -run=^$ -fuzz=^FuzzDecodeStrictJSONObject$ -fuzztime=3s ./internal/proxy
+          go test -run=^$ -fuzz=^FuzzIsJSONContentType$ -fuzztime=3s ./internal/proxy
+          go test -run=^$ -fuzz=^FuzzParseRetryAfter$ -fuzztime=3s ./internal/router
+          go test -run=^$ -fuzz=^FuzzValidatePATLabel$ -fuzztime=3s ./internal/oidcui
+          go test -run=^$ -fuzz=^FuzzOpenJSON$ -fuzztime=3s ./internal/oidcui

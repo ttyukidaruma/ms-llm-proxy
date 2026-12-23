@@ -1,6 +1,8 @@
 package router
 
 import (
+	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -426,16 +428,23 @@ func IsRetryableStatus(status int) bool {
 }
 
 // ParseRetryAfter parses an HTTP Retry-After header (delta-seconds or HTTP-date).
+// Large delta-seconds values are clamped to prevent int64 time.Duration overflow.
 func ParseRetryAfter(val string, now time.Time) time.Duration {
 	val = strings.TrimSpace(val)
 	if val == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(val); err == nil {
+	const maxRetryAfterSeconds = int64(math.MaxInt64 / time.Second)
+	if secs, err := strconv.ParseInt(val, 10, 64); err == nil {
 		if secs <= 0 {
 			return 0
 		}
+		if secs > maxRetryAfterSeconds {
+			return time.Duration(maxRetryAfterSeconds) * time.Second
+		}
 		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(val, "-") {
+		return time.Duration(maxRetryAfterSeconds) * time.Second
 	}
 	if t, err := http.ParseTime(val); err == nil {
 		d := t.Sub(now)

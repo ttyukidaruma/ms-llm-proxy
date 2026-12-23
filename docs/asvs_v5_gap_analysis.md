@@ -42,7 +42,7 @@
 | **V12** | Secure Communication | 適用 | **充足（改修済み）** | L3ギャップあり | 非ループバック上流/OIDC URL での `https://` 強制を実装済み。L3 は全ホップ mTLS 強制・OCSP/CRL・短命証明書自動更新 |
 | **V13** | Configuration | 適用 | **充足（改修済み）** | L3ギャップあり | systemd `LoadCredential` (`CREDENTIALS_DIRECTORY`) 読み込み対応済み。L3 は Vault/Key Vault 動的シークレット・署名済み不変イメージ |
 | **V14** | Data Protection | 適用 | **充足（改修済み）** | 一部 L3 充足 | 全機微エンドポイントでの `Cache-Control: no-store` 統一・上流によるセキュリティヘッダ弱体化防止に加え、RE2 線形時間プリコール機微情報・PII ガードレール（`block`/`redact`/`audit_only`、層 2 スプールへのマスク保存対応）を実装済み。L3 残課題は層 2 スプール・`pats.json` の KMS エンベロープ暗号化 |
-| **V15** | Secure Coding and Architecture | 適用 | **充足（運用併用）** | L3ギャップあり | ホワイトリスト最小依存（外部 3 モジュールのみ）・`-race` テスト・原子的ファイル書込。CI での定期 `govulncheck` / SBOM は運用側で組み込み。L3 は SLSA/SBOM 署名・継続ファジング・seccomp |
+| **V15** | Secure Coding and Architecture | 適用 | **充足（運用併用）** | **一部 L3 充足** | ホワイトリスト最小依存（外部 3 モジュールのみ）・`-race` テスト・原子的ファイル書込に加え、CI での定期 `govulncheck`・`gosec`・セキュリティ重要パーサ向け Go ネイティブ Fuzz テスト（`go test -fuzz`）を組み込み済み（SLSA/SBOM 署名・専用 seccomp は将来課題） |
 | **V16** | Security Logging and Error Handling | 適用 | **充足（改修済み）** | L3ギャップあり | OIDC 失敗・CSRF 拒否・セッション失効・PAT 失効拒否の Control Plane 監査ログ、Panic リカバリミドルウェア実装済み。L3 は暗号学的ログハッシュチェーン／署名・mTLS 直接転送 |
 | **V17** | WebRTC | 対象外 | **対象外 (N/A)** | **対象外 (N/A)** | WebRTC 未使用 |
 
@@ -155,7 +155,7 @@
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
 |---|---|---|---|---|
 | V15.1 / V15.2（依存管理・脆弱性検査・並行安全性） | L2 | 最小限の許可依存（`go.mod`）、`govulncheck`、`go test -race`、原子的ファイル書込 | **充足（運用併用）** | 外部依存はホワイトリスト 3 モジュールのみ。`go test -race ./...` 全件パス。CI での定期 `govulncheck` / SBOM 出力は運用側で組み込み |
-| V15.2 / V15.3（サプライチェーン防衛・ファジング・サンドボックス） | L3 | SLSA レベル 3 ビルド・SBOM 署名、継続的ファズテスト（`go test -fuzz`）、専用 seccomp プロファイル | **L3ギャップ（将来課題）** | 未実装 |
+| V15.2 / V15.3（サプライチェーン防衛・ファジング・サンドボックス） | L3 | SLSA レベル 3 ビルド・SBOM 署名、継続的ファズテスト（`go test -fuzz`）、専用 seccomp プロファイル | **一部充足** | `internal/{auth,config,guardrail,proxy,router,oidcui}` に Go ネイティブ Fuzz テスト群を追加し `.github/workflows/security.yml` へ定期実行を組み込み済み（SLSA/SBOM 署名・専用 seccomp は将来課題） |
 
 ### V16: Security Logging and Error Handling
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
