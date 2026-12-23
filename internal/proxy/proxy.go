@@ -522,6 +522,14 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 				auditRequestBody = encoded
 			}
 		}
+	} else if guardRes.Triggered && cfg.Guardrails.RedactInAudit {
+		// In audit_only mode with redact_in_audit=true, forward the original prompt to upstream
+		// while redacting secrets before persisting to the Layer 2 audit spool.
+		if redactedCopy, changed := h.guardrails.RedactRequestCopy(cfg, bodyMap); changed {
+			if encoded, encErr := json.Marshal(redactedCopy); encErr == nil {
+				auditRequestBody = encoded
+			}
+		}
 	}
 
 	// 7. Enforce audit admission policy (Graceful / Strict Fail-Closed).

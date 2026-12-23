@@ -146,3 +146,93 @@ func TestGuardrailAuditOnlyAndHotReload(t *testing.T) {
 		t.Fatalf("expected hot-reloaded config to switch action to block, got %+v", res2)
 	}
 }
+
+func TestGuardrailExpandedBuiltinRulesAndCustomPAT(t *testing.T) {
+	eng := NewEngine()
+	cfg := makeGuardrailConfig(t, config.GuardrailActionRedact, []string{
+		"proxy_pat",
+		"azure_sas_token",
+		"jwt",
+		"slack_token",
+		"google_api_key",
+		"jp_my_number",
+	}, nil)
+
+	// Assemble synthetic test fixtures dynamically so static secret scanners do not treat them as real leaked tokens.
+	jwtSample := "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	sasSample := "https://acct.blob.core.windows.net/c/b?sv=2022-11-02&ss=b&srt=o&sp=r&se=2027-01-01T00:00:00Z&" + "sig=" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789%3D"
+	customPAT := "fpk_" + "alice01_" + "abcdefghijklmnopqrstuvwxyz123456"
+	slackTok := "xox" + "b-123456789012-1234567890123-" + "abcdefghijklmnopqrstuvwx"
+	googleKey := "AIza" + "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"
+	validMyNum := "1234-5678-9018"
+	invalidMyNum := "1234-5678-9019"
+	allZeroMyNum := "0000-0000-0000"
+
+	body := map[string]any{
+		"model": "gpt-5",
+		"messages": []any{
+			map[string]any{
+				"role": "user",
+				"content": strings.Join([]string{
+					"pat=" + customPAT,
+					"sas=" + sasSample,
+					"jwt=" + jwtSample,
+					"slack=" + slackTok,
+					"google=" + googleKey,
+					"mynum_ok=" + validMyNum,
+					"mynum_bad=" + invalidMyNum,
+					"mynum_zero=" + allZeroMyNum,
+				}, "\n"),
+			},
+		},
+	}
+
+	res, mutated := eng.InspectRequest(cfg, body)
+	if !res.Triggered || !mutated {
+		t.Fatalf("expected all expanded rules triggered and redacted, got %+v mutated=%v", res, mutated)
+	}
+	content := body["messages"].([]any)[0].(map[string]any)["content"].(string)
+	for _, want := range []string{
+		"[REDACTED:proxy_pat]",
+		"[REDACTED:azure_sas_token]",
+		"[REDACTED:jwt]",
+		"[REDACTED:slack_token]",
+		"[REDACTED:google_api_key]",
+		"[REDACTED:jp_my_number]",
+		"mynum_bad=" + invalidMyNum,
+		"mynum_zero=" + allZeroMyNum,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("expected %q in redacted content:\n%s", want, content)
+		}
+	}
+	for _, forbidden := range []string{customPAT, jwtSample, slackTok, googleKey, validMyNum} {
+		if strings.Contains(content, forbidden) {
+			t.Fatalf("secret %q leaked after redaction:\n%s", forbidden, content)
+		}
+	}
+}
+
+func TestGuardrailRedactRequestCopyDoesNotMutateOriginal(t *testing.T) {
+	eng := NewEngine()
+	cfg := makeGuardrailConfig(t, config.GuardrailActionAuditOnly, []string{"aws_access_key"}, nil)
+
+	orig := map[string]any{
+		"model": "gpt-5",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "leak AKIAIOSFODNN7EXAMPLE here"},
+		},
+	}
+	cp, changed := eng.RedactRequestCopy(cfg, orig)
+	if !changed || cp == nil {
+		t.Fatal("expected RedactRequestCopy to redact secret")
+	}
+	origText := orig["messages"].([]any)[0].(map[string]any)["content"].(string)
+	cpText := cp["messages"].([]any)[0].(map[string]any)["content"].(string)
+	if !strings.Contains(origText, "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("original map was unexpectedly mutated: %q", origText)
+	}
+	if strings.Contains(cpText, "AKIAIOSFODNN7EXAMPLE") || !strings.Contains(cpText, "[REDACTED:aws_access_key]") {
+		t.Fatalf("expected redacted copy, got: %q", cpText)
+	}
+}
