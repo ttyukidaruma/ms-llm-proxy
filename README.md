@@ -36,6 +36,7 @@ govulncheck ./...
 ### GitHub Actions 自動検証
 - **CI (`.github/workflows/ci.yml`)**: `main` 向け Pull Request・`main` への push・手動実行時に、`go mod verify` / `go mod tidy -diff`、`gofmt`、`go vet`、`golangci-lint`（`.golangci.yml`）、`go test -race`、ビルドおよび `live` タグのコンパイル検証を自動実行します。
 - **Security Scan (`.github/workflows/security.yml`)**: 毎日 06:00 JST（UTC 21:00）の定期実行、依存ファイル変更 PR、および手動実行時に `govulncheck ./...` と `gosec` 静的セキュリティスキャンを実行します。
+- **CodeRabbit Auto Review (`.github/workflows/coderabbit-auto-review.yml`)**: 30 分ごとにオープンな PR を確認し、CodeRabbit 無料 OSS プランの上限（1 回/時間）に合わせて直近 61 分以内のレビュー実行・進行中ジョブがない場合のみ、未レビューまたはレート制限でスキップされた最古の PR 1 件へ `@coderabbitai review` を自動投稿します（手動実行時は `pr_number` / `dry_run` / `force` 指定可）。利用するには対象リポジトリ限定の Fine-grained PAT（`Pull requests: Read and write`、`Metadata: Read-only` は自動付与）を Actions Secret `CODERABBIT_TRIGGER_TOKEN` に登録してください（CheckRun の参照には `GITHUB_TOKEN` の `checks: read` を使用します）。
 - **Dependabot (`.github/dependabot.yml`)**: Go モジュール・GitHub Actions・Dockerfile の依存アップデートを週次で確認します。
 
 ### 実 Microsoft Foundry 環境に対する E2E スモークテスト

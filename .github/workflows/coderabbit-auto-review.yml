@@ -1,0 +1,538 @@
+# Hourly automated CodeRabbit PR review trigger (within free OSS rate limit).
+#
+# Required setup:
+# 1. Create a Fine-grained Personal Access Token (PAT) scoped ONLY to this repository
+#    with Repository permission:
+#    - "Pull requests: Read and write" (list PRs, inspect reviews/comments, post @coderabbitai review)
+#    (GitHub automatically grants "Metadata: Read-only". Note that Fine-grained PATs do not
+#    offer a "Checks" permission, so CheckRun lookups use GITHUB_TOKEN with `checks: read`.)
+#    Note: Posting with GITHUB_TOKEN (github-actions[bot]) may be ignored by CodeRabbit;
+#    a user PAT is required so CodeRabbit accepts the @coderabbitai review command.
+# 2. Register the token as a repository Actions secret named:
+#    CODERABBIT_TRIGGER_TOKEN
+#
+# Security notes:
+# - Triggered ONLY on schedule and manual workflow_dispatch (never on pull_request/push).
+# - Uses no third-party actions and requires no repository checkout.
+# - Grants GITHUB_TOKEN only `checks: read` (no write permissions).
+# - Passes inputs via environment variables and passes tokens via curl stdin (-K -).
+name: CodeRabbit Auto Review
+
+on:
+  schedule:
+    # Check every 30 minutes and trigger at most once per 61-minute cooldown window.
+    # Checking twice per hour absorbs GitHub Actions cron jitter without missing an hourly slot.
+    - cron: "5,35 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "特定の PR 番号のみを対象にする（空欄で自動選定）"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "コメントを投稿せず判定結果のみ表示する"
+        required: false
+        type: boolean
+        default: false
+      force:
+        description: "クールダウン・進行中チェックを無視して実行する（pr_number 指定時はレビュー済み・Draft でも強制実行）"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  checks: read
+
+concurrency:
+  group: coderabbit-auto-review
+  cancel-in-progress: false
+
+jobs:
+  trigger-coderabbit-review:
+    name: Trigger CodeRabbit Review (1/hour)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CODERABBIT_TRIGGER_TOKEN: ${{ secrets.CODERABBIT_TRIGGER_TOKEN }}
+      GITHUB_CHECKS_TOKEN: ${{ github.token }}
+      TARGET_REPOSITORY: ${{ github.repository }}
+      COOLDOWN_MINUTES: "61"
+      INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+      INPUT_FORCE: ${{ inputs.force }}
+    steps:
+      - name: Select pending PR and trigger CodeRabbit review
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          api_base="${GITHUB_API_URL:-https://api.github.com}"
+          secrets_url="https://github.com/${TARGET_REPOSITORY}/settings/secrets/actions"
+
+          write_summary() {
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              cat >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          }
+
+          if [[ -z "${CODERABBIT_TRIGGER_TOKEN}" ]]; then
+            echo "::error::Secret CODERABBIT_TRIGGER_TOKEN is not configured."
+            write_summary <<EOF
+          ## ❌ CodeRabbit 自動レビュー失敗（Secret 未設定）
+
+          リポジトリ Secret \`CODERABBIT_TRIGGER_TOKEN\` が設定されていません。
+
+          ### 対応手順
+          1. GitHub の **Settings → Developer settings → Personal access tokens → Fine-grained tokens** で対象リポジトリを \`${TARGET_REPOSITORY}\` のみに限定し、Repository permissions の \`Pull requests: Read and write\` を付与した PAT を作成してください（\`Metadata: Read-only\` は自動で付与されます）。
+          2. リポジトリの **Settings → Secrets and variables → Actions**（${secrets_url}）に \`CODERABBIT_TRIGGER_TOKEN\` として登録してください。
+          EOF
+            exit 1
+          fi
+
+          if [[ -z "${GITHUB_CHECKS_TOKEN:-}" ]]; then
+            echo "::error::GITHUB_CHECKS_TOKEN (github.token) is not available."
+            exit 1
+          fi
+
+          if ! [[ "${COOLDOWN_MINUTES}" =~ ^[0-9]+$ ]]; then
+            echo "::error::COOLDOWN_MINUTES must be a non-negative integer."
+            exit 1
+          fi
+
+          if [[ -n "${INPUT_PR_NUMBER}" ]] && ! [[ "${INPUT_PR_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid pr_number input: ${INPUT_PR_NUMBER} (must be a positive integer)."
+            exit 1
+          fi
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+
+          # Perform a GitHub REST API request passing the Bearer token over stdin.
+          # Usage: _github_api_request <TOKEN> <TOKEN_KIND> <METHOD> <PATH_AND_QUERY> <OUT_FILE> [JSON_BODY]
+          _github_api_request() {
+            local token="$1"
+            local token_kind="$2"
+            local method="$3"
+            local path="$4"
+            local out_file="$5"
+            local payload="${6:-}"
+            local url="${api_base}${path}"
+            local http_code
+
+            if [[ -n "${payload}" ]]; then
+              http_code="$(
+                printf 'header = "Authorization: Bearer %s"\n' "${token}" | \
+                  curl -sS --max-time 30 \
+                    -K - \
+                    -X "${method}" \
+                    -H "Accept: application/vnd.github+json" \
+                    -H "X-GitHub-Api-Version: 2022-11-28" \
+                    -H "Content-Type: application/json" \
+                    -d "${payload}" \
+                    -o "${out_file}" \
+                    -w "%{http_code}" \
+                    "${url}"
+              )"
+            else
+              http_code="$(
+                printf 'header = "Authorization: Bearer %s"\n' "${token}" | \
+                  curl -sS --max-time 30 \
+                    -K - \
+                    -X "${method}" \
+                    -H "Accept: application/vnd.github+json" \
+                    -H "X-GitHub-Api-Version: 2022-11-28" \
+                    -o "${out_file}" \
+                    -w "%{http_code}" \
+                    "${url}"
+              )"
+            fi
+
+            local expected_ok="false"
+            if [[ "${method}" == "POST" ]]; then
+              if [[ "${http_code}" == "201" || "${http_code}" == "200" ]]; then
+                expected_ok="true"
+              fi
+            elif [[ "${http_code}" == "200" ]]; then
+              expected_ok="true"
+            fi
+
+            if [[ "${expected_ok}" != "true" ]]; then
+              local api_msg hint
+              api_msg="$(jq -r '.message // "unknown error"' "${out_file}" 2>/dev/null || echo "unparseable response")"
+              if [[ "${token_kind}" == "checks" ]]; then
+                hint="ワークフローの \`permissions.checks: read\` 設定を確認してください。"
+              else
+                hint="\`CODERABBIT_TRIGGER_TOKEN\` の有効期限切れ、無効化、または権限不足（\`Pull requests: Read and write\` が必要）。"
+              fi
+              echo "::error::GitHub API ${method} ${path} failed (HTTP ${http_code}): ${api_msg}"
+              write_summary <<EOF
+          ## ❌ CodeRabbit 自動レビュー失敗（API エラー: HTTP ${http_code}）
+
+          - **エンドポイント**: \`${method} ${path}\`
+          - **API メッセージ**: \`${api_msg}\`
+          - **考えられる原因**: ${hint}
+          EOF
+              exit 1
+            fi
+
+            if ! jq -e . "${out_file}" >/dev/null 2>&1; then
+              echo "::error::GitHub API ${method} ${path} returned invalid JSON."
+              exit 1
+            fi
+          }
+
+          github_api() {
+            local method="$1"
+            local path="$2"
+            local out_file="$3"
+            local payload="${4:-}"
+            _github_api_request "${CODERABBIT_TRIGGER_TOKEN}" "pat" "${method}" "${path}" "${out_file}" "${payload}"
+          }
+
+          github_checks_api() {
+            local path="$1"
+            local out_file="$2"
+            _github_api_request "${GITHUB_CHECKS_TOKEN}" "checks" GET "${path}" "${out_file}"
+          }
+
+          # Fetch up to 10 pages (1000 items) of a paginated JSON array endpoint.
+          github_api_get_array() {
+            local base_path="$1"
+            local out_file="$2"
+            local sep="?"
+            if [[ "${base_path}" == *"?"* ]]; then
+              sep="&"
+            fi
+
+            printf '[]\n' > "${out_file}"
+            local page=1
+            local max_pages=10
+            local page_file="${tmp_dir}/page.json"
+            local merged_file="${tmp_dir}/merged.json"
+
+            while (( page <= max_pages )); do
+              github_api GET "${base_path}${sep}per_page=100&page=${page}" "${page_file}"
+              local count
+              count="$(jq 'length' "${page_file}")"
+              jq -s '.[0] + .[1]' "${out_file}" "${page_file}" > "${merged_file}"
+              mv "${merged_file}" "${out_file}"
+              if (( count < 100 )); then
+                break
+              fi
+              page=$((page + 1))
+            done
+          }
+
+          iso_to_epoch() {
+            local ts="$1"
+            if [[ -z "${ts}" || "${ts}" == "null" ]]; then
+              echo "0"
+              return 0
+            fi
+            date -u -d "${ts}" +%s 2>/dev/null || echo "0"
+          }
+
+          now_epoch="$(date -u +%s)"
+          cooldown_seconds=$((COOLDOWN_MINUTES * 60))
+
+          open_prs_file="${tmp_dir}/open_prs.json"
+          github_api_get_array "/repos/${TARGET_REPOSITORY}/pulls?state=open&sort=created&direction=asc" "${open_prs_file}"
+
+          open_pr_count="$(jq 'length' "${open_prs_file}")"
+          if (( open_pr_count == 0 )); then
+            echo "No open pull requests found."
+            write_summary <<EOF
+          ## ℹ️ CodeRabbit 自動レビュー: 対象 PR なし
+
+          現在オープンな Pull Request はありません。
+          EOF
+            exit 0
+          fi
+
+          # Track global cooldown & active review state across open PRs and recently updated closed PRs.
+          active_review_pr=""
+          cooldown_until_epoch=0
+          cooldown_reason=""
+
+          update_cooldown() {
+            local until_epoch="$1"
+            local reason="$2"
+            if (( until_epoch > cooldown_until_epoch )); then
+              cooldown_until_epoch="${until_epoch}"
+              cooldown_reason="${reason}"
+            fi
+          }
+
+          inspect_pr_cooldown_only() {
+            local pr_num="$1"
+            local head_sha="$2"
+            local checks_file="${tmp_dir}/checks_${pr_num}.json"
+            local reviews_file="${tmp_dir}/reviews_${pr_num}.json"
+
+            github_checks_api "/repos/${TARGET_REPOSITORY}/commits/${head_sha}/check-runs?check_name=CodeRabbit&per_page=100" "${checks_file}"
+            github_api_get_array "/repos/${TARGET_REPOSITORY}/pulls/${pr_num}/reviews" "${reviews_file}"
+
+            local in_prog
+            in_prog="$(jq -r '[.check_runs[]? | select(.status != "completed")] | length' "${checks_file}")"
+            if (( in_prog > 0 )) && [[ -z "${active_review_pr}" ]]; then
+              active_review_pr="${pr_num}"
+            fi
+
+            local latest_check_ts
+            latest_check_ts="$(jq -r '
+              [.check_runs[]? | select(.status == "completed" and .conclusion == "success") | (.started_at // .completed_at // empty)]
+              | sort | last // empty
+            ' "${checks_file}")"
+            if [[ -n "${latest_check_ts}" ]]; then
+              local ts_epoch
+              ts_epoch="$(iso_to_epoch "${latest_check_ts}")"
+              if (( ts_epoch > 0 )); then
+                update_cooldown "$((ts_epoch + cooldown_seconds))" "PR #${pr_num} で CodeRabbit レビューが ${latest_check_ts} に実行済み"
+              fi
+            fi
+
+            local latest_review_ts
+            latest_review_ts="$(jq -r '
+              [.[] | select((.user.login // "") | test("^coderabbitai(\\[bot\\])?$")) | (.submitted_at // empty)]
+              | sort | last // empty
+            ' "${reviews_file}")"
+            if [[ -n "${latest_review_ts}" ]]; then
+              local rev_epoch
+              rev_epoch="$(iso_to_epoch "${latest_review_ts}")"
+              if (( rev_epoch > 0 )); then
+                update_cooldown "$((rev_epoch + cooldown_seconds))" "PR #${pr_num} で CodeRabbit レビューが ${latest_review_ts} に投稿済み"
+              fi
+            fi
+          }
+
+          # Also inspect recently updated closed PRs (within cooldown + 15m) so merged PRs still count toward the hourly quota.
+          closed_prs_file="${tmp_dir}/closed_prs.json"
+          github_api GET "/repos/${TARGET_REPOSITORY}/pulls?state=closed&sort=updated&direction=desc&per_page=10" "${closed_prs_file}"
+          closed_cutoff=$((now_epoch - cooldown_seconds - 900))
+          while IFS=$'\t' read -r c_num c_sha c_updated; do
+            [[ -z "${c_num}" ]] && continue
+            c_epoch="$(iso_to_epoch "${c_updated}")"
+            if (( c_epoch >= closed_cutoff )); then
+              inspect_pr_cooldown_only "${c_num}" "${c_sha}"
+            fi
+          done < <(jq -r '.[] | [.number, .head.sha, .updated_at] | @tsv' "${closed_prs_file}")
+
+          target_pr=""
+          target_title=""
+          target_url=""
+          target_sha=""
+          summary_rows_file="${tmp_dir}/summary_rows.md"
+          : > "${summary_rows_file}"
+
+          append_summary_table() {
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              {
+                echo ""
+                echo "### オープン PR 状況"
+                echo "| PR | タイトル | Head SHA | 状態 |"
+                echo "| --- | --- | --- | --- |"
+                cat "${summary_rows_file}"
+              } >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          }
+
+          while IFS=$'\t' read -r pr_num pr_draft pr_sha pr_url; do
+            [[ -z "${pr_num}" ]] && continue
+            pr_title="$(jq -r --argjson n "${pr_num}" '.[] | select(.number == $n) | .title' "${open_prs_file}")"
+            pr_body="$(jq -r --argjson n "${pr_num}" '.[] | select(.number == $n) | (.body // "")' "${open_prs_file}")"
+
+            checks_file="${tmp_dir}/checks_${pr_num}.json"
+            reviews_file="${tmp_dir}/reviews_${pr_num}.json"
+            comments_file="${tmp_dir}/comments_${pr_num}.json"
+
+            github_checks_api "/repos/${TARGET_REPOSITORY}/commits/${pr_sha}/check-runs?check_name=CodeRabbit&per_page=100" "${checks_file}"
+            github_api_get_array "/repos/${TARGET_REPOSITORY}/pulls/${pr_num}/reviews" "${reviews_file}"
+            github_api_get_array "/repos/${TARGET_REPOSITORY}/issues/${pr_num}/comments" "${comments_file}"
+
+            # 1. Check active (queued / in_progress) CodeRabbit CheckRun
+            in_prog_count="$(jq -r '[.check_runs[]? | select(.status != "completed")] | length' "${checks_file}")"
+            if (( in_prog_count > 0 )) && [[ -z "${active_review_pr}" ]]; then
+              active_review_pr="${pr_num}"
+            fi
+
+            # 2. Check completed success CheckRun on head SHA
+            check_success_ts="$(jq -r '
+              [.check_runs[]? | select(.status == "completed" and .conclusion == "success") | (.started_at // .completed_at // empty)]
+              | sort | last // empty
+            ' "${checks_file}")"
+            if [[ -n "${check_success_ts}" ]]; then
+              ts_epoch="$(iso_to_epoch "${check_success_ts}")"
+              if (( ts_epoch > 0 )); then
+                update_cooldown "$((ts_epoch + cooldown_seconds))" "PR #${pr_num} で CodeRabbit レビューが ${check_success_ts} に実行済み"
+              fi
+            fi
+
+            # 3. Check CodeRabbit PR reviews (for cooldown & head SHA coverage)
+            latest_review_ts="$(jq -r '
+              [.[] | select((.user.login // "") | test("^coderabbitai(\\[bot\\])?$")) | (.submitted_at // empty)]
+              | sort | last // empty
+            ' "${reviews_file}")"
+            if [[ -n "${latest_review_ts}" ]]; then
+              rev_epoch="$(iso_to_epoch "${latest_review_ts}")"
+              if (( rev_epoch > 0 )); then
+                update_cooldown "$((rev_epoch + cooldown_seconds))" "PR #${pr_num} で CodeRabbit レビューが ${latest_review_ts} に投稿済み"
+              fi
+            fi
+
+            head_reviewed_count="$(jq -r --arg sha "${pr_sha}" '
+              [.[] | select(((.user.login // "") | test("^coderabbitai(\\[bot\\])?$")) and .commit_id == $sha)] | length
+            ' "${reviews_file}")"
+
+            # 4. Check comments for recent manual/auto triggers and CodeRabbit rate-limit messages
+            last_trigger_ts="$(jq -r '
+              [.[]
+                | select(((.user.login // "") | test("^coderabbitai(\\[bot\\])?$")) | not)
+                | select((.body // "") | test("(?im)(^|\\n)[ \\t]*@coderabbitai[ \\t]+(full[ \\t]+)?review([ \\t]|\\r?\\n|$)"))
+                | .created_at
+              ] | sort | last // empty
+            ' "${comments_file}")"
+
+            last_ratelimit_json="$(jq -c '
+              [.[]
+                | select((.user.login // "") | test("^coderabbitai(\\[bot\\])?$"))
+                | select((.body // "") | contains("rate limited by coderabbit.ai"))
+              ] | sort_by(.created_at) | last // empty
+            ' "${comments_file}")"
+
+            last_ratelimit_ts=""
+            if [[ -n "${last_ratelimit_json}" ]]; then
+              last_ratelimit_ts="$(printf '%s' "${last_ratelimit_json}" | jq -r '.created_at // empty')"
+              rl_epoch="$(iso_to_epoch "${last_ratelimit_ts}")"
+              rl_body="$(printf '%s' "${last_ratelimit_json}" | jq -r '.body // ""')"
+              # Parse "Next included review available in N minute(s)." when present.
+              rl_wait_min="$(printf '%s' "${rl_body}" | grep -oE 'Next included review available in [0-9]+ minute' | grep -oE '[0-9]+' | head -n 1 || true)"
+              if [[ -n "${rl_wait_min}" ]] && (( rl_epoch > 0 )); then
+                update_cooldown "$((rl_epoch + (rl_wait_min + 1) * 60))" "PR #${pr_num} でレート制限応答（${last_ratelimit_ts}、残り約 ${rl_wait_min} 分）"
+              fi
+            fi
+
+            if [[ -n "${last_trigger_ts}" ]]; then
+              trig_epoch="$(iso_to_epoch "${last_trigger_ts}")"
+              rl_epoch="$(iso_to_epoch "${last_ratelimit_ts}")"
+              # If a trigger was posted recently and has NOT yet received a later rate-limit response,
+              # honor the cooldown so we do not double-post while CodeRabbit is processing/queuing.
+              if (( trig_epoch > 0 && trig_epoch >= rl_epoch )); then
+                update_cooldown "$((trig_epoch + cooldown_seconds))" "PR #${pr_num} で ${last_trigger_ts} に @coderabbitai review 投稿済み"
+              fi
+            fi
+
+            # Determine per-PR eligibility status
+            pr_status=""
+            if (( in_prog_count > 0 )); then
+              pr_status="レビュー進行中"
+            elif [[ -n "${check_success_ts}" ]] || (( head_reviewed_count > 0 )); then
+              pr_status="レビュー済み（最新コミット）"
+            elif [[ "${pr_draft}" == "true" ]]; then
+              pr_status="スキップ（Draft PR）"
+            elif printf '%s' "${pr_body}" | grep -iqE '@coderabbitai[[:space:]]+ignore'; then
+              pr_status="スキップ（@coderabbitai ignore）"
+            else
+              pr_status="レビュー待ち"
+            fi
+
+            safe_title="$(printf '%s' "${pr_title}" | tr '\r\n' '  ' | sed 's/|/\\|/g')"
+
+            if [[ -z "${target_pr}" ]]; then
+              if [[ -n "${INPUT_PR_NUMBER}" ]]; then
+                if [[ "${INPUT_PR_NUMBER}" == "${pr_num}" ]] && { [[ "${pr_status}" == "レビュー待ち" ]] || [[ "${INPUT_FORCE}" == "true" ]]; }; then
+                  target_pr="${pr_num}"
+                  target_title="${safe_title}"
+                  target_url="${pr_url}"
+                  target_sha="${pr_sha}"
+                fi
+              elif [[ "${pr_status}" == "レビュー待ち" ]]; then
+                target_pr="${pr_num}"
+                target_title="${safe_title}"
+                target_url="${pr_url}"
+                target_sha="${pr_sha}"
+              fi
+            fi
+
+            printf '| [#%s](%s) | %s | `%s` | %s |\n' "${pr_num}" "${pr_url}" "${safe_title}" "${pr_sha:0:7}" "${pr_status}" >> "${summary_rows_file}"
+          done < <(jq -r '.[] | [.number, (.draft | tostring), .head.sha, .html_url] | @tsv' "${open_prs_file}")
+
+          if [[ -n "${INPUT_PR_NUMBER}" ]]; then
+            pr_exists="$(jq -r --argjson n "${INPUT_PR_NUMBER}" '[.[] | select(.number == $n)] | length' "${open_prs_file}")"
+            if (( pr_exists == 0 )); then
+              echo "::error::Specified PR #${INPUT_PR_NUMBER} is not an open PR."
+              exit 1
+            fi
+          fi
+
+          # Respect active review & cooldown unless force=true
+          if [[ "${INPUT_FORCE}" != "true" ]]; then
+            if [[ -n "${active_review_pr}" ]]; then
+              echo "Skipping: CodeRabbit review is currently in progress on PR #${active_review_pr}."
+              write_summary <<EOF
+          ## ⏳ CodeRabbit 自動レビュー: レビュー進行中のためスキップ
+
+          PR #${active_review_pr} で CodeRabbit のレビューが進行中のため、今回の実行は見送りました。
+          EOF
+              append_summary_table
+              exit 0
+            fi
+
+            if (( cooldown_until_epoch > now_epoch )); then
+              remaining_sec=$((cooldown_until_epoch - now_epoch))
+              remaining_min=$(((remaining_sec + 59) / 60))
+              unlock_jst="$(TZ=Asia/Tokyo date -d "@${cooldown_until_epoch}" '+%Y-%m-%d %H:%M:%S %Z')"
+              echo "Skipping: Cooldown active (${remaining_min}m remaining, until ${unlock_jst}). Reason: ${cooldown_reason}"
+              write_summary <<EOF
+          ## ⏳ CodeRabbit 自動レビュー: クールダウン中のためスキップ
+
+          無料プランの 1 時間あたり 1 回制限を保護するため、今回の実行は見送りました。
+
+          - **理由**: ${cooldown_reason}
+          - **次回実行可能時刻**: ${unlock_jst}（残り約 ${remaining_min} 分）
+          - **次の候補 PR**: ${target_pr:+#${target_pr}}${target_pr:-なし}
+          EOF
+              append_summary_table
+              exit 0
+            fi
+          fi
+
+          if [[ -z "${target_pr}" ]]; then
+            echo "No eligible unreviewed PR found."
+            write_summary <<EOF
+          ## ✅ CodeRabbit 自動レビュー: 未レビューの PR はありません
+
+          すべての対象オープン PR は最新コミットまでレビュー済み（またはスキップ対象）です。
+          EOF
+            append_summary_table
+            exit 0
+          fi
+
+          if [[ "${INPUT_DRY_RUN}" == "true" ]]; then
+            echo "[DRY RUN] Would post '@coderabbitai review' on PR #${target_pr} (${target_sha:0:7})."
+            write_summary <<EOF
+          ## 🧪 CodeRabbit 自動レビュー（Dry Run）
+
+          コメント投稿は行いませんでした。通常実行時は以下の PR がトリガー対象になります。
+
+          - **対象 PR**: [#${target_pr}](${target_url}) — ${target_title}
+          - **Head SHA**: \`${target_sha:0:7}\`
+          EOF
+            append_summary_table
+            exit 0
+          fi
+
+          comment_res="${tmp_dir}/comment_response.json"
+          github_api POST "/repos/${TARGET_REPOSITORY}/issues/${target_pr}/comments" "${comment_res}" '{"body":"@coderabbitai review"}'
+          comment_url="$(jq -r '.html_url // empty' "${comment_res}")"
+
+          echo "Triggered CodeRabbit review on PR #${target_pr} (${target_sha:0:7}): ${comment_url}"
+          write_summary <<EOF
+          ## 🤖 CodeRabbit 自動レビューをトリガーしました
+
+          - **対象 PR**: [#${target_pr}](${target_url}) — ${target_title}
+          - **Head SHA**: \`${target_sha:0:7}\`
+          - **投稿コメント**: ${comment_url}
+          EOF
+          append_summary_table
