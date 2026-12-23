@@ -210,6 +210,7 @@ type OIDCConfig struct {
 	SessionMaxLifetimeMin        int      `json:"session_max_lifetime_min,omitempty"`
 	PATStorePath                 string   `json:"pat_store_path"`
 	PATMaxTTLDays                int      `json:"pat_max_ttl_days"`
+	MaxPATsPerUser               *int     `json:"max_pats_per_user,omitempty"`
 	DefaultRPMLimit              int      `json:"default_rpm_limit"`
 	DefaultTPMLimit              int      `json:"default_tpm_limit,omitempty"`
 	DefaultMaxConcurrentRequests int      `json:"default_max_concurrent_requests"`
@@ -624,6 +625,9 @@ func (c *Config) Validate() error {
 	if c.OIDC.SessionIdleTimeoutMin > c.OIDC.SessionMaxLifetimeMin {
 		errs = append(errs, fmt.Errorf("oidc.session_idle_timeout_min (%d) must be <= oidc.session_max_lifetime_min (%d)", c.OIDC.SessionIdleTimeoutMin, c.OIDC.SessionMaxLifetimeMin))
 	}
+	if c.OIDC.MaxPATsPerUser != nil && *c.OIDC.MaxPATsPerUser < 0 {
+		errs = append(errs, errors.New("oidc.max_pats_per_user must be >= 0"))
+	}
 
 	if c.OIDC.DefaultTPMLimit < 0 {
 		errs = append(errs, errors.New("oidc.default_tpm_limit must be >= 0"))
@@ -980,6 +984,15 @@ func (c *Config) ResolveUserBudget(userID string, isOIDC bool) (monthlyUSD, dail
 		break
 	}
 	return monthlyUSD, dailyUSD
+}
+
+// EffectiveMaxPATsPerUser returns the maximum number of active PATs allowed per user.
+// Defaults to 20 when omitted; explicit 0 means unlimited.
+func (o *OIDCConfig) EffectiveMaxPATsPerUser() int {
+	if o == nil || o.MaxPATsPerUser == nil {
+		return 20
+	}
+	return *o.MaxPATsPerUser
 }
 
 // BudgetLocation returns the configured timezone location for budget period resets (default UTC).
