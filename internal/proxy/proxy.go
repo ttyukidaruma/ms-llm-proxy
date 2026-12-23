@@ -822,6 +822,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		KeyID:             principal.KeyID,
 		EndpointPath:      r.URL.Path,
 		ModelRequested:    requestedModel,
+		ModelServed:       servedRoute.CanonicalModel,
 		ModelDeployment:   servedRoute.Deployment,
 		RequestHeaders:    sanitizedReqHeaders,
 		RequestBody:       string(auditRequestBody),

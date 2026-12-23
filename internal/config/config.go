@@ -196,6 +196,8 @@ type AuditConfig struct {
 	QueueWaitTimeoutSec  int    `json:"queue_wait_timeout_sec"`
 	MinFreeBytes         uint64 `json:"min_free_bytes"`
 	MaxConsecutiveErrors int    `json:"max_consecutive_errors"`
+	EnableHashChain      bool   `json:"enable_hash_chain,omitempty"`
+	ChainHMACKeyEnv      string `json:"chain_hmac_key_env,omitempty"`
 }
 
 // OIDCConfig configures Entra ID OIDC login and self-service PAT management.

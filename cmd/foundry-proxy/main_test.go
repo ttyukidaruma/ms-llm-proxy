@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"ms-llm-proxy/internal/audit"
 	"ms-llm-proxy/internal/config"
@@ -101,5 +102,74 @@ func TestValidateCLI(t *testing.T) {
 	errBuf.Reset()
 	if err := run([]string{"validate", "--config", badPath}, &out, &errBuf); err == nil {
 		t.Fatal("expected validate to fail on invalid config")
+	}
+}
+
+func TestAuditVerifyCLI(t *testing.T) {
+	dir := t.TempDir()
+	spoolDir := filepath.Join(dir, "spool")
+	logPath := filepath.Join(dir, "layer1.jsonl")
+
+	var logBuf bytes.Buffer
+	al, err := audit.New(config.AuditConfig{
+		EnablePayloadCapture: true,
+		PayloadSpoolDir:      spoolDir,
+		FailureMode:          config.FailureModeStrictFailClosed,
+		EnableHashChain:      true,
+	}, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reqID := audit.NewRequestID(now)
+	if err := al.Record(audit.DataPlaneEntry{
+		Timestamp:       now,
+		RequestID:       reqID,
+		UserID:          "alice",
+		KeyID:           "k_1",
+		EndpointPath:    "/v1/chat/completions",
+		ModelRequested:  "gpt-5",
+		ModelDeployment: "dep-gpt5",
+		APIStyle:        config.APIStyleOpenAIV1,
+		StatusCode:      200,
+		Outcome:         "ok",
+	}, &audit.PayloadRecord{
+		RequestID:       reqID,
+		Timestamp:       now,
+		UserID:          "alice",
+		KeyID:           "k_1",
+		EndpointPath:    "/v1/chat/completions",
+		ModelRequested:  "gpt-5",
+		ModelDeployment: "dep-gpt5",
+		RequestBody:     `{"model":"gpt-5"}`,
+		ResponseStatus:  200,
+		ResponseBody:    `{"ok":true}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := al.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, logBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"audit-verify", "--log", logPath, "--spool-dir", spoolDir, "--check-orphans", "--verify-chain", "--json"}, &out, &errBuf); err != nil {
+		t.Fatalf("audit-verify expected pass, got err=%v out=%s stderr=%s", err, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"verified_payloads": 1`) || !strings.Contains(out.String(), `"verified_chain_entries": 1`) {
+		t.Fatalf("unexpected audit-verify JSON output:\n%s", out.String())
+	}
+
+	// Tamper log file -> audit-verify must return non-nil error.
+	tampered := strings.Replace(logBuf.String(), `"user_id":"alice"`, `"user_id":"eve"`, 1)
+	if err := os.WriteFile(logPath, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"audit-verify", "--log", logPath, "--spool-dir", spoolDir, "--verify-chain"}, &out, &errBuf); err == nil {
+		t.Fatalf("expected audit-verify to fail on tampered log, out=%s", out.String())
 	}
 }

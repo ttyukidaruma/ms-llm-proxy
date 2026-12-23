@@ -49,6 +49,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runKeygen(args[1:], stdout, stderr)
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
+	case "audit-verify":
+		return runAuditVerify(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
@@ -63,6 +65,80 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  foundry-proxy serve --config <config.json>")
 	fmt.Fprintln(w, "  foundry-proxy validate --config <config.json>")
 	fmt.Fprintln(w, "  foundry-proxy keygen --user <user_id> --days <valid_days>")
+	fmt.Fprintln(w, "  foundry-proxy audit-verify --log <layer1.jsonl|-> [--spool-dir <dir>] [--check-orphans] [--verify-chain] [--chain-hmac-key-env <ENV>] [--json]")
+}
+
+func runAuditVerify(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("audit-verify", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	logPath := fs.String("log", "-", "Path to Layer 1 JSONL audit log file (or '-' for stdin)")
+	spoolDir := fs.String("spool-dir", "", "Path to Layer 2 payload spool directory for SHA-256 and gzip verification")
+	checkOrphans := fs.Bool("check-orphans", false, "Report .json.gz spool files not referenced by Layer 1 log")
+	verifyChain := fs.Bool("verify-chain", false, "Verify Layer 1 cryptographic hash/HMAC chain continuity")
+	chainKeyEnv := fs.String("chain-hmac-key-env", "", "Secret env/credential name for HMAC-SHA256 Layer 1 chain verification")
+	jsonOut := fs.Bool("json", false, "Output verification report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var hmacKey []byte
+	if *chainKeyEnv != "" {
+		secret, err := config.LoadSecret(*chainKeyEnv)
+		if err != nil {
+			return fmt.Errorf("load chain HMAC key (%s): %w", *chainKeyEnv, err)
+		}
+		hmacKey = []byte(secret)
+	}
+
+	var reader io.Reader
+	if *logPath == "-" {
+		reader = os.Stdin
+	} else {
+		f, err := os.Open(*logPath)
+		if err != nil {
+			return fmt.Errorf("open audit log %q: %w", *logPath, err)
+		}
+		defer func() { _ = f.Close() }()
+		reader = f
+	}
+
+	report, err := audit.Verify(reader, audit.VerifyOptions{
+		SpoolDir:     *spoolDir,
+		CheckOrphans: *checkOrphans,
+		VerifyChain:  *verifyChain,
+		ChainHMACKey: hmacKey,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+	} else {
+		fmt.Fprintf(stdout, "audit-verify: lines=%d data_plane=%d control=%d verified_payloads=%d verified_chain=%d issues=%d orphans=%d\n",
+			report.TotalLines,
+			report.DataPlaneEvents,
+			report.ControlEvents,
+			report.VerifiedPayloads,
+			report.VerifiedChainEntries,
+			len(report.Issues),
+			len(report.OrphanFiles),
+		)
+		for _, iss := range report.Issues {
+			fmt.Fprintf(stdout, "  [ISSUE] line=%d category=%s req=%s file=%s: %s\n",
+				iss.Line, iss.Category, iss.RequestID, iss.File, iss.Message)
+		}
+		for _, orph := range report.OrphanFiles {
+			fmt.Fprintf(stdout, "  [ORPHAN] %s\n", orph)
+		}
+	}
+
+	if !report.OK() {
+		return fmt.Errorf("audit verification failed: %d issue(s), %d orphan file(s)", len(report.Issues), len(report.OrphanFiles))
+	}
+	return nil
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) error {

@@ -43,7 +43,7 @@
 | **V13** | Configuration | 適用 | **充足（改修済み）** | L3ギャップあり | systemd `LoadCredential` (`CREDENTIALS_DIRECTORY`) 読み込み対応済み。L3 は Vault/Key Vault 動的シークレット・署名済み不変イメージ |
 | **V14** | Data Protection | 適用 | **充足（改修済み）** | 一部 L3 充足 | 全機微エンドポイントでの `Cache-Control: no-store` 統一・上流によるセキュリティヘッダ弱体化防止に加え、RE2 線形時間プリコール機微情報・PII ガードレール（`block`/`redact`/`audit_only`、層 2 スプールへのマスク保存対応）を実装済み。L3 残課題は層 2 スプール・`pats.json` の KMS エンベロープ暗号化 |
 | **V15** | Secure Coding and Architecture | 適用 | **充足（運用併用）** | L3ギャップあり | ホワイトリスト最小依存（外部 3 モジュールのみ）・`-race` テスト・原子的ファイル書込。CI での定期 `govulncheck` / SBOM は運用側で組み込み。L3 は SLSA/SBOM 署名・継続ファジング・seccomp |
-| **V16** | Security Logging and Error Handling | 適用 | **充足（改修済み）** | L3ギャップあり | OIDC 失敗・CSRF 拒否・セッション失効・PAT 失効拒否の Control Plane 監査ログ、Panic リカバリミドルウェア実装済み。L3 は暗号学的ログハッシュチェーン／署名・mTLS 直接転送 |
+| **V16** | Security Logging and Error Handling | 適用 | **充足（改修済み）** | **一部 L3 充足** | OIDC 失敗・CSRF 拒否・セッション失効・PAT 失効拒否の Control Plane 監査ログ、Panic リカバリミドルウェアに加え、任意の層 1 ハッシュ／HMAC チェーン（`audit.enable_hash_chain`）および `audit-verify` 改ざん検証 CLI を実装済み（SIEM 直接 mTLS 転送は将来課題） |
 | **V17** | WebRTC | 対象外 | **対象外 (N/A)** | **対象外 (N/A)** | WebRTC 未使用 |
 
 ---
@@ -163,7 +163,7 @@
 | V16.2 / V16.4（構造化ログ・ログ改ざん検知・機微情報除外） | L2 | JSON 構造化ログ（CRLF インジェクション耐性）、トークン非出力、層 2 ファイル SHA-256 突合、Fail-Closed | **充足** | `audit.go` で実装済み |
 | V16.3（セキュリティイベント網羅） | L2 | 認証成功/失敗、認可拒否、CSRF 拒否、OIDC ログイン失敗、セッション失効、設定変更の全記録 | **充足（改修済み）** | Data Plane 拒否・Control Plane 正常系に加え、`oidc_login_failed`, `csrf_rejected`, `session_expired`, `pat_revoke_denied`, `auth_rate_limited`, `unsupported_media_type`, `guardrail_blocked`, `deployment_cooldown`, `deployment_recovered` を記録（ガードレール発動時はルール名のみ記録し秘密値非出力） |
 | V16.5（安全なエラーハンドリング・Panic 保護） | L1/L2 | 内部詳細やスタックトレースをクライアントに露出せず、汎用エラーを返却 | **充足（改修済み）** | `SecurityMiddleware` で panic を安全に捕捉し、`http_panic` Control Plane ログ記録＋汎用 `500` JSON を返却（`http.ErrAbortHandler` は透過） |
-| V16.4（ログの暗号学的完全性チェーン・耐改ざん転送） | L3 | 層 1 ログエントリ間の HMAC/ハッシュチェーン、プロキシから WORM/SIEM への直接 mTLS 転送 | **L3ギャップ（将来課題）** | 現状は Fluent Bit 等のローカルエージェント経由転送と層 2 ファイル単位 SHA-256 |
+| V16.4（ログの暗号学的完全性チェーン・耐改ざん転送） | L3 | 層 1 ログエントリ間の HMAC/ハッシュチェーン、プロキシから WORM/SIEM への直接 mTLS 転送 | **一部充足** | 任意の層 1 SHA-256 / HMAC-SHA256 ハッシュチェーン（`audit.enable_hash_chain` / `chain_hmac_key_env`）および層 1/層 2 突合検証 CLI（`foundry-proxy audit-verify`）を実装済み。WORM/SIEM への直接 mTLS 転送は将来課題 |
 
 ### V17: WebRTC
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
