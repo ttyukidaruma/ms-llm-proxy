@@ -6,24 +6,36 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"ms-llm-proxy/internal/config"
 )
 
-// CertReloader holds a TLS keypair and supports lock-protected zero-downtime reload via SIGHUP.
+// CertReloader holds a server TLS keypair and optional mTLS Client CA pool, supporting
+// lock-protected zero-downtime reload via SIGHUP.
 type CertReloader struct {
-	certFile string
-	keyFile  string
+	certFile     string
+	keyFile      string
+	clientCAFile string
 
-	mu   sync.RWMutex
-	cert *tls.Certificate
+	mu        sync.RWMutex
+	cert      *tls.Certificate
+	notAfter  time.Time
+	clientCAs *x509.CertPool
 }
 
-// NewCertReloader loads the initial certificate/key pair from disk.
+// NewCertReloader loads the initial server certificate/key pair from disk.
 func NewCertReloader(certFile, keyFile string) (*CertReloader, error) {
+	return NewCertReloaderWithClientCA(certFile, keyFile, "")
+}
+
+// NewCertReloaderWithClientCA loads the initial server certificate/key pair and optional
+// mTLS Client CA pool from disk.
+func NewCertReloaderWithClientCA(certFile, keyFile, clientCAFile string) (*CertReloader, error) {
 	r := &CertReloader{
-		certFile: certFile,
-		keyFile:  keyFile,
+		certFile:     certFile,
+		keyFile:      keyFile,
+		clientCAFile: clientCAFile,
 	}
 	if err := r.Reload(); err != nil {
 		return nil, err
@@ -31,15 +43,38 @@ func NewCertReloader(certFile, keyFile string) (*CertReloader, error) {
 	return r, nil
 }
 
-// Reload reads the latest certificate and private key from disk.
-// On failure, the previously loaded certificate remains active.
+// Reload reads the latest server certificate/key and optional mTLS Client CA bundle from disk.
+// On failure, both the previously loaded certificate and Client CA pool remain active.
 func (r *CertReloader) Reload() error {
 	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
 	if err != nil {
 		return fmt.Errorf("load TLS keypair (%s, %s): %w", r.certFile, r.keyFile, err)
 	}
+	var notAfter time.Time
+	if len(cert.Certificate) > 0 {
+		if leaf, parseErr := x509.ParseCertificate(cert.Certificate[0]); parseErr == nil {
+			cert.Leaf = leaf
+			notAfter = leaf.NotAfter.UTC()
+		}
+	}
+
+	var nextClientCAs *x509.CertPool
+	if r.clientCAFile != "" {
+		pemData, err := os.ReadFile(r.clientCAFile)
+		if err != nil {
+			return fmt.Errorf("read client CA file %q: %w", r.clientCAFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemData) {
+			return fmt.Errorf("no valid PEM certificates found in client CA file %q", r.clientCAFile)
+		}
+		nextClientCAs = pool
+	}
+
 	r.mu.Lock()
 	r.cert = &cert
+	r.notAfter = notAfter
+	r.clientCAs = nextClientCAs
 	r.mu.Unlock()
 	return nil
 }
@@ -54,10 +89,30 @@ func (r *CertReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate,
 	return r.cert, nil
 }
 
+// CertNotAfter returns the UTC expiration timestamp of the currently active server leaf certificate.
+func (r *CertReloader) CertNotAfter() time.Time {
+	if r == nil {
+		return time.Time{}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.notAfter
+}
+
+// ClientCAs returns the currently active mTLS client CA certificate pool (nil if mTLS is disabled).
+func (r *CertReloader) ClientCAs() *x509.CertPool {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.clientCAs
+}
+
 // NewServerTLSConfig builds a hardened server tls.Config (TLS 1.2 AEAD-only or TLS 1.3)
-// with optional mTLS client certificate verification and hot-reloadable server cert.
+// with optional hot-reloadable mTLS client certificate verification and server cert.
 func NewServerTLSConfig(cfg config.TLSConfig) (*tls.Config, *CertReloader, error) {
-	reloader, err := NewCertReloader(cfg.CertFile, cfg.KeyFile)
+	reloader, err := NewCertReloaderWithClientCA(cfg.CertFile, cfg.KeyFile, cfg.ClientCAFile)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -82,16 +137,16 @@ func NewServerTLSConfig(cfg config.TLSConfig) (*tls.Config, *CertReloader, error
 	}
 
 	if cfg.ClientCAFile != "" {
-		pemData, err := os.ReadFile(cfg.ClientCAFile)
-		if err != nil {
-			return nil, nil, fmt.Errorf("read client CA file %q: %w", cfg.ClientCAFile, err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pemData) {
-			return nil, nil, fmt.Errorf("no valid PEM certificates found in client CA file %q", cfg.ClientCAFile)
-		}
-		tlsCfg.ClientCAs = pool
+		tlsCfg.ClientCAs = reloader.ClientCAs()
 		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+		baseTemplate := tlsCfg.Clone()
+		// Dynamically supply the latest mTLS ClientCAs pool and server certificate on every handshake.
+		tlsCfg.GetConfigForClient = func(_ *tls.ClientHelloInfo) (*tls.Config, error) {
+			cfgCopy := baseTemplate.Clone()
+			cfgCopy.ClientCAs = reloader.ClientCAs()
+			cfgCopy.GetCertificate = reloader.GetCertificate
+			return cfgCopy, nil
+		}
 	}
 
 	return tlsCfg, reloader, nil

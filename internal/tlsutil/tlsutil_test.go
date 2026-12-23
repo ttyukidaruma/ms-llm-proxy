@@ -167,4 +167,52 @@ func TestCertReloadAndMTLS(t *testing.T) {
 	if got := resp2.TLS.PeerCertificates[0].Subject.CommonName; got != "server-v2" {
 		t.Fatalf("expected peer CN server-v2 after reload, got %q", got)
 	}
+	if reloader.CertNotAfter().IsZero() {
+		t.Fatal("expected non-zero CertNotAfter on active server certificate")
+	}
+
+	// Zero-downtime mTLS Client CA rotation: switch client CA from CA1 to CA2.
+	ca2PEM, _, ca2Cert, ca2Key := generateCertPair(t, "test-ca-v2", true, nil, nil)
+	cli2PEM, cli2KeyPEM, _, _ := generateCertPair(t, "opencode-client-v2", false, ca2Cert, ca2Key)
+
+	if err := os.WriteFile(caFile, ca2PEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloader.Reload(); err != nil {
+		t.Fatalf("Reload with new client CA failed: %v", err)
+	}
+
+	// Old client cert (signed by CA1) must now be rejected.
+	mtlsOldClient := &http.Client{Transport: &http.Transport{TLSClientConfig: clientWithCertTLS.Clone()}}
+	if _, err := mtlsOldClient.Get("https://" + ln.Addr().String()); err == nil {
+		t.Fatal("expected old CA1 client cert to be rejected after mTLS CA reload")
+	}
+
+	// New client cert (signed by CA2) must now be accepted (server cert is still signed by CA1).
+	cli2KeyPair, err := tls.X509KeyPair(cli2PEM, cli2KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client2TLS := clientWithCertTLS.Clone()
+	client2TLS.Certificates = []tls.Certificate{cli2KeyPair}
+	mtlsNewClient := &http.Client{Transport: &http.Transport{TLSClientConfig: client2TLS}}
+	resp3, err := mtlsNewClient.Get("https://" + ln.Addr().String())
+	if err != nil {
+		t.Fatalf("expected new CA2 client cert to succeed after mTLS CA reload: %v", err)
+	}
+	resp3.Body.Close()
+
+	// Corrupted client CA file on reload must fail and keep CA2 active.
+	if err := os.WriteFile(caFile, []byte("not-a-valid-pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloader.Reload(); err == nil {
+		t.Fatal("expected Reload failure on corrupt client CA file")
+	}
+	mtlsAfterFailedReload := &http.Client{Transport: &http.Transport{TLSClientConfig: client2TLS.Clone()}}
+	resp4, err := mtlsAfterFailedReload.Get("https://" + ln.Addr().String())
+	if err != nil {
+		t.Fatalf("expected CA2 to remain active after failed reload: %v", err)
+	}
+	resp4.Body.Close()
 }
