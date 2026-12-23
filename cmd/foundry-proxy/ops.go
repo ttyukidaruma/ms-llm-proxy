@@ -61,11 +61,25 @@ func verifyRuntimeReadiness(cfg *config.Config) error {
 	return errors.Join(errs...)
 }
 
-func runPAT(args []string, stdout, stderr io.Writer) error {
+func splitCLIAction(args []string) (action string, rest []string, ok bool) {
 	if len(args) == 0 {
+		return "", nil, false
+	}
+	for i, arg := range args {
+		if i == 0 {
+			action = arg
+			continue
+		}
+		rest = append(rest, arg)
+	}
+	return action, rest, true
+}
+
+func runPAT(args []string, stdout, stderr io.Writer) error {
+	action, flagArgs, ok := splitCLIAction(args)
+	if !ok {
 		return errors.New("pat subcommand required (list | revoke | revoke-user | prune)")
 	}
-	action := args[0]
 	fs := flag.NewFlagSet("pat "+action, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	storePath := fs.String("store", "", "Path to PAT store JSON file (e.g. /var/lib/foundry-proxy/pats.json)")
@@ -73,7 +87,7 @@ func runPAT(args []string, stdout, stderr io.Writer) error {
 	keyID := fs.String("key-id", "", "Key ID to revoke")
 	olderThanDays := fs.Int("older-than-days", 30, "Prune revoked/expired PATs older than this many days")
 	jsonOut := fs.Bool("json", false, "Output in JSON format")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*storePath) == "" {
@@ -157,10 +171,10 @@ func runPAT(args []string, stdout, stderr io.Writer) error {
 }
 
 func runBudget(args []string, stdout, stderr io.Writer) error {
-	if len(args) == 0 {
+	action, flagArgs, ok := splitCLIAction(args)
+	if !ok {
 		return errors.New("budget subcommand required (list | reset)")
 	}
-	action := args[0]
 	fs := flag.NewFlagSet("budget "+action, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	storePath := fs.String("store", "", "Path to budget store JSON file (e.g. /var/lib/foundry-proxy/budget.json)")
@@ -168,7 +182,7 @@ func runBudget(args []string, stdout, stderr io.Writer) error {
 	userID := fs.String("user", "", "User ID to reset")
 	period := fs.String("period", "all", "Period to reset: daily, monthly, or all")
 	jsonOut := fs.Bool("json", false, "Output in JSON format")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*storePath) == "" {
