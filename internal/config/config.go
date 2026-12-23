@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -104,6 +105,7 @@ type ServerConfig struct {
 	StreamIdleTimeoutSec             int       `json:"stream_idle_timeout_sec"`
 	AuthFailureRPM                   int       `json:"auth_failure_rpm,omitempty"`
 	MaxTokensCap                     int       `json:"max_tokens_cap,omitempty"`
+	TrustedProxies                   []string  `json:"trusted_proxies,omitempty"`
 }
 
 // TLSConfig configures server-side TLS and optional mTLS.
@@ -373,6 +375,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.MaxTokensCap < 0 {
 		errs = append(errs, errors.New("server.max_tokens_cap must be >= 0"))
+	}
+	for i, raw := range c.Server.TrustedProxies {
+		if err := validateIPOrCIDR(raw); err != nil {
+			errs = append(errs, fmt.Errorf("server.trusted_proxies[%d]: %w", i, err))
+		}
 	}
 	if c.Server.TLS.MinVersion != "1.2" && c.Server.TLS.MinVersion != "1.3" {
 		errs = append(errs, fmt.Errorf("server.tls.min_version must be '1.2' or '1.3', got %q", c.Server.TLS.MinVersion))
@@ -1014,6 +1021,23 @@ func isValidSHA256Hex(s string) bool {
 	}
 	_, err := hex.DecodeString(s)
 	return err == nil
+}
+
+func validateIPOrCIDR(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return errors.New("must not be empty")
+	}
+	if strings.Contains(s, "/") {
+		if _, err := netip.ParsePrefix(s); err != nil {
+			return fmt.Errorf("invalid CIDR %q: %w", raw, err)
+		}
+		return nil
+	}
+	if _, err := netip.ParseAddr(s); err != nil {
+		return fmt.Errorf("invalid IP %q: %w", raw, err)
+	}
+	return nil
 }
 
 func validateHTTPURL(raw string) error {

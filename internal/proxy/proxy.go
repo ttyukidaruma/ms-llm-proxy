@@ -35,6 +35,7 @@ type Handler struct {
 	auth        *auth.Authenticator
 	limiter     *ratelimit.Limiter
 	authFailLim *ratelimit.IPRateLimiter
+	clientIP    *ratelimit.ClientIPResolver
 	auditLogger *audit.Logger
 	foundryAuth foundry.AuthProvider
 	budget      *budget.Tracker
@@ -120,6 +121,7 @@ func NewHandler(
 		auth:        authenticator,
 		limiter:     limiter,
 		authFailLim: ratelimit.NewIPRateLimiter(),
+		clientIP:    ratelimit.NewClientIPResolver(),
 		auditLogger: auditLogger,
 		foundryAuth: foundryAuth,
 		router:      router.New(),
@@ -177,9 +179,10 @@ func (h *Handler) authenticateReadEndpoint(
 	cfg *config.Config,
 ) (*auth.Principal, func(), bool) {
 	w.Header().Set("X-Request-Id", reqID)
-	if h.authFailLim.IsLimited(r.RemoteAddr, cfg.Server.AuthFailureRPM) {
+	clientAddr := h.clientIP.Resolve(cfg, r)
+	if h.authFailLim.IsLimited(clientAddr, cfg.Server.AuthFailureRPM) {
 		h.logReject(now, reqID, "", "", r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
-		retryAfter := h.authFailLim.RetryAfterSeconds(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		retryAfter := h.authFailLim.RetryAfterSeconds(clientAddr, cfg.Server.AuthFailureRPM)
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Too many authentication failures. Please try again later.")
 		return nil, nil, false
@@ -187,14 +190,14 @@ func (h *Handler) authenticateReadEndpoint(
 
 	rawToken, err := auth.ExtractBearer(r.Header.Get("Authorization"))
 	if err != nil {
-		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		h.authFailLim.Allow(clientAddr, cfg.Server.AuthFailureRPM)
 		h.logReject(now, reqID, "", "", r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid or missing API key.")
 		return nil, nil, false
 	}
 	principal, keyID, err := h.auth.Authenticate(rawToken, now)
 	if err != nil {
-		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		h.authFailLim.Allow(clientAddr, cfg.Server.AuthFailureRPM)
 		h.logReject(now, reqID, "", keyID, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid, revoked, or expired API key.")
 		return nil, nil, false
@@ -364,17 +367,18 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	defer decInflight()
 
 	// 1. Pre-auth brute-force protection (ASVS v5.0 V6.3.1) & personal API key authentication.
-	if h.authFailLim.IsLimited(r.RemoteAddr, cfg.Server.AuthFailureRPM) {
+	clientAddr := h.clientIP.Resolve(cfg, r)
+	if h.authFailLim.IsLimited(clientAddr, cfg.Server.AuthFailureRPM) {
 		h.logReject(start, reqID, "", "", r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
 		h.metrics.ObserveRequest(r.URL.Path, "", "auth_rate_limited", http.StatusTooManyRequests, time.Since(realStart))
-		retryAfter := h.authFailLim.RetryAfterSeconds(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		retryAfter := h.authFailLim.RetryAfterSeconds(clientAddr, cfg.Server.AuthFailureRPM)
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Too many authentication failures. Please try again later.")
 		return
 	}
 	rawToken, err := auth.ExtractBearer(r.Header.Get("Authorization"))
 	if err != nil {
-		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		h.authFailLim.Allow(clientAddr, cfg.Server.AuthFailureRPM)
 		h.logReject(start, reqID, "", "", r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, "", "auth_failed", http.StatusUnauthorized, time.Since(realStart))
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid or missing API key.")
@@ -382,7 +386,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	principal, keyID, err := h.auth.Authenticate(rawToken, start)
 	if err != nil {
-		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		h.authFailLim.Allow(clientAddr, cfg.Server.AuthFailureRPM)
 		h.logReject(start, reqID, "", keyID, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, "", "auth_failed", http.StatusUnauthorized, time.Since(realStart))
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid, revoked, or expired API key.")
@@ -494,7 +498,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 				RequestID:       reqID,
 				UserID:          principal.UserID,
 				KeyID:           principal.KeyID,
-				RemoteAddr:      r.RemoteAddr,
+				RemoteAddr:      clientAddr,
 				EndpointPath:    r.URL.Path,
 				ModelRequested:  requestedModel,
 				ModelDeployment: primaryRoute.Deployment,
@@ -790,7 +794,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		RequestID:          reqID,
 		UserID:             principal.UserID,
 		KeyID:              principal.KeyID,
-		RemoteAddr:         r.RemoteAddr,
+		RemoteAddr:         clientAddr,
 		EndpointPath:       r.URL.Path,
 		ModelRequested:     requestedModel,
 		ModelServed:        servedRoute.CanonicalModel,
@@ -1131,12 +1135,13 @@ func (h *Handler) logReject(
 	status int,
 	outcome, detail string,
 ) {
+	clientAddr := h.clientIP.Resolve(h.cfgHolder.Get(), r)
 	h.auditLogger.LogMetaOnly(audit.DataPlaneEntry{
 		Timestamp:       ts,
 		RequestID:       reqID,
 		UserID:          userID,
 		KeyID:           keyID,
-		RemoteAddr:      r.RemoteAddr,
+		RemoteAddr:      clientAddr,
 		EndpointPath:    r.URL.Path,
 		ModelRequested:  modelReq,
 		ModelDeployment: modelDep,
