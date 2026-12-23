@@ -119,6 +119,8 @@ type DataPlaneEntry struct {
 	StatusCode         int
 	Outcome            string
 	LatencyMS          int64
+	HasUpstreamTTFB    bool
+	UpstreamTTFBMS     int64
 	PromptTokens       int64
 	CachedPromptTokens int64
 	CompletionTokens   int64
@@ -563,6 +565,9 @@ func (l *Logger) emitDataPlane(level slog.Level, e DataPlaneEntry) {
 		slog.String("audit_status", e.AuditStatus),
 		slog.String("payload_file", e.PayloadFile),
 		slog.String("payload_sha256", e.PayloadSHA256),
+	}
+	if e.HasUpstreamTTFB {
+		attrs = append(attrs, slog.Int64("upstream_ttfb_ms", e.UpstreamTTFBMS))
 	}
 	if e.ModelServed != "" && e.ModelServed != e.ModelRequested {
 		attrs = append(attrs, slog.String("model_served", e.ModelServed))

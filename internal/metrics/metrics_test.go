@@ -21,6 +21,7 @@ func TestRegistryPrometheusOutputAndConcurrency(t *testing.T) {
 			dec := reg.IncInflight()
 			defer dec()
 			reg.ObserveRequest("/v1/chat/completions", "gpt-5", "ok", 200, 150*time.Millisecond)
+			reg.ObserveUpstreamTTFB("gpt-5", 80*time.Millisecond)
 			reg.ObserveTokensAndCost("gpt-5", 1000, 200, 500, 6_000_000)
 			reg.ObserveRetries("gpt-5", 1)
 			reg.ObserveFallback("gpt-5", "gpt-4o")
@@ -39,6 +40,7 @@ func TestRegistryPrometheusOutputAndConcurrency(t *testing.T) {
 		"foundry_proxy_audit_dropped_total 2",
 		`foundry_proxy_requests_total{endpoint="/v1/chat/completions",model="gpt-5",outcome="ok",status_class="2xx"} 8`,
 		`foundry_proxy_request_duration_seconds_count{endpoint="/v1/chat/completions"} 8`,
+		`foundry_proxy_upstream_ttfb_seconds_count{model="gpt-5"} 8`,
 		`foundry_proxy_tokens_total{model="gpt-5",type="prompt"} 8000`,
 		`foundry_proxy_tokens_total{model="gpt-5",type="cached"} 1600`,
 		`foundry_proxy_tokens_total{model="gpt-5",type="completion"} 4000`,
@@ -92,6 +94,9 @@ func TestMetricsHTTPHandlerAuthAndBruteForceASVS(t *testing.T) {
 	h.ServeHTTP(recThrottled, reqThrottled)
 	if recThrottled.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after brute-force failures, got %d", recThrottled.Code)
+	}
+	if recThrottled.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429 /metrics response")
 	}
 
 	// Valid token from clean IP -> 200 + Cache-Control: no-store + Prometheus text.
