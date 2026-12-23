@@ -196,6 +196,7 @@ type AuditConfig struct {
 	QueueWaitTimeoutSec  int    `json:"queue_wait_timeout_sec"`
 	MinFreeBytes         uint64 `json:"min_free_bytes"`
 	MaxConsecutiveErrors int    `json:"max_consecutive_errors"`
+	RetentionDays        int    `json:"retention_days,omitempty"`
 }
 
 // OIDCConfig configures Entra ID OIDC login and self-service PAT management.
@@ -609,6 +610,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Audit.EnablePayloadCapture && strings.TrimSpace(c.Audit.PayloadSpoolDir) == "" {
 		errs = append(errs, errors.New("audit.payload_spool_dir is required when audit.enable_payload_capture is true"))
+	}
+	if c.Audit.RetentionDays < 0 {
+		errs = append(errs, errors.New("audit.retention_days must be >= 0"))
 	}
 
 	if _, err := time.LoadLocation(c.Budget.Timezone); err != nil {

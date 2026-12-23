@@ -176,6 +176,7 @@ func runServe(args []string, stdout io.Writer) error {
 	var metricsAuthToken string
 	if cfg.Metrics.Enabled {
 		metricsReg = metrics.NewRegistry(auditLogger.IsHealthy, auditLogger.DroppedCount)
+		metricsReg.SetAuditSpoolMetricsFuncs(auditLogger.QueueLength, auditLogger.QueueCapacity, auditLogger.SpoolFreeBytes)
 		if cfg.Metrics.AuthTokenEnv != "" {
 			metricsAuthToken, err = config.LoadSecret(cfg.Metrics.AuthTokenEnv)
 			if err != nil {

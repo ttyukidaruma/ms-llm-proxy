@@ -219,6 +219,12 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 		}
 	}
 
+	if cfg.EnablePayloadCapture && cfg.RetentionDays > 0 {
+		_, _ = l.PruneExpired(time.Now().UTC())
+		l.wg.Add(1)
+		go l.retentionLoop()
+	}
+
 	return l, nil
 }
 
@@ -254,6 +260,136 @@ func (l *Logger) IsHealthy() bool {
 // DroppedCount returns the number of dropped Layer 2 payloads since startup.
 func (l *Logger) DroppedCount() int64 {
 	return l.droppedCount.Load()
+}
+
+// QueueLength returns the current number of buffered Layer 2 audit jobs waiting for persistence.
+func (l *Logger) QueueLength() int {
+	if l == nil {
+		return 0
+	}
+	return len(l.queue)
+}
+
+// QueueCapacity returns the configured capacity of the Layer 2 async audit queue.
+func (l *Logger) QueueCapacity() int {
+	if l == nil {
+		return 0
+	}
+	return cap(l.queue)
+}
+
+// SpoolFreeBytes returns the available bytes on the Layer 2 spool filesystem when payload capture is enabled.
+func (l *Logger) SpoolFreeBytes() (uint64, bool) {
+	if l == nil || !l.cfg.EnablePayloadCapture || strings.TrimSpace(l.cfg.PayloadSpoolDir) == "" {
+		return 0, false
+	}
+	l.healthMu.Lock()
+	fn := l.freeBytesFn
+	l.healthMu.Unlock()
+	if fn == nil {
+		return 0, false
+	}
+	free, err := fn(l.cfg.PayloadSpoolDir)
+	if err != nil {
+		return 0, false
+	}
+	return free, true
+}
+
+// PruneExpired removes Layer 2 spool YYYY/MM/DD date directories strictly older than
+// audit.retention_days relative to now (UTC). When retention_days <= 0, no files are deleted.
+func (l *Logger) PruneExpired(now time.Time) (int, error) {
+	if l == nil || !l.cfg.EnablePayloadCapture || l.cfg.RetentionDays <= 0 || strings.TrimSpace(l.cfg.PayloadSpoolDir) == "" {
+		return 0, nil
+	}
+
+	cutoff := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -l.cfg.RetentionDays)
+	years, err := os.ReadDir(l.cfg.PayloadSpoolDir)
+	if err != nil {
+		return 0, fmt.Errorf("read spool dir: %w", err)
+	}
+
+	removedDirs := 0
+	var firstErr error
+	for _, yEnt := range years {
+		if !yEnt.IsDir() || len(yEnt.Name()) != 4 || !isAllASCII(yEnt.Name()) {
+			continue
+		}
+		yearPath := filepath.Join(l.cfg.PayloadSpoolDir, yEnt.Name())
+		months, mErr := os.ReadDir(yearPath)
+		if mErr != nil {
+			if firstErr == nil {
+				firstErr = mErr
+			}
+			continue
+		}
+		for _, mEnt := range months {
+			if !mEnt.IsDir() || len(mEnt.Name()) != 2 || !isAllASCII(mEnt.Name()) {
+				continue
+			}
+			monthPath := filepath.Join(yearPath, mEnt.Name())
+			days, dErr := os.ReadDir(monthPath)
+			if dErr != nil {
+				if firstErr == nil {
+					firstErr = dErr
+				}
+				continue
+			}
+			for _, dEnt := range days {
+				if !dEnt.IsDir() || len(dEnt.Name()) != 2 || !isAllASCII(dEnt.Name()) {
+					continue
+				}
+				dayTime, parseErr := time.Parse("2006/01/02", yEnt.Name()+"/"+mEnt.Name()+"/"+dEnt.Name())
+				if parseErr != nil {
+					continue
+				}
+				if dayTime.Before(cutoff) {
+					dayPath := filepath.Join(monthPath, dEnt.Name())
+					if rmErr := os.RemoveAll(dayPath); rmErr != nil {
+						if firstErr == nil {
+							firstErr = rmErr
+						}
+						continue
+					}
+					removedDirs++
+				}
+			}
+			// Remove month dir only if completely empty (os.Remove fails safely if non-empty).
+			_ = os.Remove(monthPath)
+		}
+		_ = os.Remove(yearPath)
+	}
+
+	if removedDirs > 0 {
+		l.LogControl(slog.LevelInfo, "audit_spool_pruned", "system", "", "success",
+			fmt.Sprintf("removed_dirs=%d cutoff=%s", removedDirs, cutoff.Format("2006-01-02")))
+	}
+	return removedDirs, firstErr
+}
+
+func (l *Logger) retentionLoop() {
+	defer l.wg.Done()
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.shutdownCh:
+			return
+		case now := <-ticker.C:
+			if _, err := l.PruneExpired(now.UTC()); err != nil {
+				l.LogControl(slog.LevelWarn, "audit_spool_pruned", "system", "", "error", err.Error())
+			}
+		}
+	}
+}
+
+func isAllASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 // CheckAdmission validates whether a new LLM request may proceed under the configured failure_mode.
