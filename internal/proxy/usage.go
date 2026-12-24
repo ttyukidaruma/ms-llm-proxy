@@ -129,8 +129,17 @@ func (p *StreamUsageParser) Usage() (Usage, bool) {
 }
 
 func (p *StreamUsageParser) detectMode(chunk []byte) {
-	// Accumulate leading bytes (bounded) until we can distinguish SSE ("data:" / "event:" / ":")
-	// from non-SSE JSON responses (starting with '{' or '[').
+	// Skip leading whitespace before accumulating probe bytes so whitespace
+	// never exhausts the bounded probe budget when Content-Type lacks an SSE hint.
+	if len(p.lineBuf) == 0 {
+		chunk = bytes.TrimLeft(chunk, " \t\r\n")
+		if len(chunk) == 0 {
+			return
+		}
+	}
+
+	// Accumulate leading non-whitespace bytes (bounded) until we can distinguish
+	// SSE ("data:" / "event:" / ":") from non-SSE JSON responses (starting with '{' or '[').
 	const probeLimit = 64
 	consumed := len(chunk)
 	if len(p.lineBuf)+consumed > probeLimit {
@@ -143,18 +152,10 @@ func (p *StreamUsageParser) detectMode(chunk []byte) {
 		p.lineBuf = append(p.lineBuf, chunk[:consumed]...)
 	}
 
-	trimmed := bytes.TrimLeft(p.lineBuf, " \t\r\n")
-	if len(trimmed) == 0 {
-		if len(p.lineBuf) >= probeLimit {
-			p.mode = sseModeNotSSE
-			p.lineBuf = nil
-		}
-		return
-	}
 	switch {
-	case bytes.HasPrefix(trimmed, []byte("data:")),
-		bytes.HasPrefix(trimmed, []byte("event:")),
-		trimmed[0] == ':':
+	case bytes.HasPrefix(p.lineBuf, []byte("data:")),
+		bytes.HasPrefix(p.lineBuf, []byte("event:")),
+		p.lineBuf[0] == ':':
 		p.mode = sseModeSSE
 		buffered := p.lineBuf
 		p.lineBuf = nil
@@ -162,7 +163,7 @@ func (p *StreamUsageParser) detectMode(chunk []byte) {
 		if consumed < len(chunk) {
 			p.consumeSSEBytes(chunk[consumed:])
 		}
-	case len(trimmed) < 6 && (bytes.HasPrefix([]byte("data:"), trimmed) || bytes.HasPrefix([]byte("event:"), trimmed)):
+	case len(p.lineBuf) < 6 && (bytes.HasPrefix([]byte("data:"), p.lineBuf) || bytes.HasPrefix([]byte("event:"), p.lineBuf)):
 		// Need more bytes before deciding.
 		return
 	default:
@@ -240,7 +241,8 @@ func ExtractUsageDetails(contentType string, body []byte) Usage {
 
 	isSSE := strings.Contains(strings.ToLower(contentType), "text/event-stream") ||
 		bytes.HasPrefix(trimmed, []byte("data:")) ||
-		bytes.HasPrefix(trimmed, []byte("event:"))
+		bytes.HasPrefix(trimmed, []byte("event:")) ||
+		trimmed[0] == ':'
 
 	if !isSSE {
 		u, _ := extractUsageFromJSON(trimmed)
