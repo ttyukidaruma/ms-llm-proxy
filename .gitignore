@@ -32,3 +32,7 @@ pats.json
 
 # Git worktrees for concurrent multi-agent development
 /.worktrees/
+
+# Python bytecode cache (for local automation scripts)
+__pycache__/
+*.pyc
