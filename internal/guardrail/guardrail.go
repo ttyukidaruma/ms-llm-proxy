@@ -42,7 +42,7 @@ var builtinCatalog = map[string]rule{
 	},
 	"proxy_pat": {
 		name: "proxy_pat",
-		re:   regexp.MustCompile(`\bfpk_k_[0-9a-fA-F]{8,}_[A-Za-z0-9_-]{20,}\b`),
+		re:   regexp.MustCompile(`\bfpk_[A-Za-z0-9][A-Za-z0-9_-]{1,63}_[A-Za-z0-9_-]{20,}\b`),
 	},
 	"aws_access_key": {
 		name: "aws_access_key",
@@ -56,9 +56,25 @@ var builtinCatalog = map[string]rule{
 		name: "azure_connection_string",
 		re:   regexp.MustCompile(`(?i)\bAccountKey=[A-Za-z0-9+/=]{32,}`),
 	},
+	"azure_sas_token": {
+		name: "azure_sas_token",
+		re:   regexp.MustCompile(`(?i)\b(?:sv=\d{4}-\d{2}-\d{2}&[^ \t\r\n"'<>]*sig=[A-Za-z0-9%+/=]{20,}|sig=[A-Za-z0-9%+/=]{20,}[^ \t\r\n"'<>]*sv=\d{4}-\d{2}-\d{2})`),
+	},
 	"openai_api_key": {
 		name: "openai_api_key",
 		re:   regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b`),
+	},
+	"jwt": {
+		name: "jwt",
+		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\b`),
+	},
+	"slack_token": {
+		name: "slack_token",
+		re:   regexp.MustCompile(`\bxox(?:b|p|a|r|s)-[0-9A-Za-z-]{20,}\b`),
+	},
+	"google_api_key": {
+		name: "google_api_key",
+		re:   regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
 	},
 	"email": {
 		name: "email",
@@ -68,6 +84,11 @@ var builtinCatalog = map[string]rule{
 		name:      "credit_card",
 		re:        regexp.MustCompile(`\b(?:\d[ -]*?){13,19}\b`),
 		validator: isValidLuhnCard,
+	},
+	"jp_my_number": {
+		name:      "jp_my_number",
+		re:        regexp.MustCompile(`\b\d{4}[ -]?\d{4}[ -]?\d{4}\b`),
+		validator: isValidJPMyNumber,
 	},
 }
 
@@ -136,6 +157,63 @@ func (e *Engine) InspectRequest(cfg *config.Config, bodyMap map[string]any) (Res
 		Action:       action,
 		MatchedRules: matched,
 	}, mutated
+}
+
+// RedactRequestCopy returns a redacted copy of bodyMap without mutating the original map.
+// Intended for audit_only + redact_in_audit mode so upstream receives the original prompt
+// while Layer 2 audit storage persists a redacted payload.
+func (e *Engine) RedactRequestCopy(cfg *config.Config, bodyMap map[string]any) (map[string]any, bool) {
+	if e == nil || cfg == nil || !cfg.Guardrails.Enabled || bodyMap == nil {
+		return nil, false
+	}
+	rules, _ := e.compiledFor(cfg)
+	if len(rules) == 0 {
+		return nil, false
+	}
+
+	cp := make(map[string]any, len(bodyMap))
+	for k, v := range bodyMap {
+		cp[k] = v
+	}
+
+	matchedSet := make(map[string]struct{})
+	mutated := false
+	inspectKeys := []string{"messages", "input", "prompt", "instructions"}
+	for _, key := range inspectKeys {
+		val, exists := cp[key]
+		if !exists {
+			continue
+		}
+		cloned := deepCloneJSONValue(val)
+		newVal, changed := inspectValue(key, cloned, rules, true, matchedSet)
+		if changed {
+			cp[key] = newVal
+			mutated = true
+		}
+	}
+	if !mutated {
+		return nil, false
+	}
+	return cp, true
+}
+
+func deepCloneJSONValue(v any) any {
+	switch tv := v.(type) {
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = deepCloneJSONValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, item := range tv {
+			out[k] = deepCloneJSONValue(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func (e *Engine) compiledFor(cfg *config.Config) ([]rule, string) {
@@ -332,4 +410,51 @@ func isValidLuhnCard(raw string) bool {
 		alt = !alt
 	}
 	return sum%10 == 0
+}
+
+// isValidJPMyNumber validates a 12-digit Japanese Individual Number (My Number)
+// using the statutory Modulus-11 check digit algorithm.
+func isValidJPMyNumber(raw string) bool {
+	var digits [12]int
+	n := 0
+	for _, r := range raw {
+		if r >= '0' && r <= '9' {
+			if n >= 12 {
+				return false
+			}
+			digits[n] = int(r - '0')
+			n++
+		} else if r != ' ' && r != '-' {
+			return false
+		}
+	}
+	if n != 12 {
+		return false
+	}
+	allSame := true
+	for i := 1; i < 12; i++ {
+		if digits[i] != digits[0] {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		return false
+	}
+	// P_k is the k-th digit from the right (excluding check digit digits[11]), k = 1..11.
+	sum := 0
+	for k := 1; k <= 11; k++ {
+		p := digits[11-k]
+		q := k + 1
+		if k >= 7 {
+			q = k - 5
+		}
+		sum += p * q
+	}
+	rem := sum % 11
+	wantCheck := 0
+	if rem > 1 {
+		wantCheck = 11 - rem
+	}
+	return digits[11] == wantCheck
 }

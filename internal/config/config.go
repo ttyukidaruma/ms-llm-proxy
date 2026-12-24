@@ -909,7 +909,9 @@ func isProtectedRequestParam(p string) bool {
 func isValidBuiltinGuardrail(name string) bool {
 	switch name {
 	case "private_key", "proxy_pat", "aws_access_key", "github_token",
-		"azure_connection_string", "openai_api_key", "email", "credit_card":
+		"azure_connection_string", "azure_sas_token", "openai_api_key",
+		"jwt", "slack_token", "google_api_key",
+		"email", "credit_card", "jp_my_number":
 		return true
 	default:
 		return false
