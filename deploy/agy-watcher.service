@@ -1,5 +1,5 @@
 [Unit]
-Description=Antigravity (@gemini) GitHub Mention Watcher for ms-llm-proxy
+Description=Antigravity (/agy & label) GitHub Watcher for ms-llm-proxy
 After=network-online.target
 Wants=network-online.target
 
@@ -9,10 +9,12 @@ WorkingDirectory=%h/src/ms-llm-proxy
 # Include user local bins (agy) and mise shims (go, linters, etc.)
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
 
-ExecStart=/usr/bin/python3 %h/src/ms-llm-proxy/scripts/gemini_watcher.py \
+ExecStart=/usr/bin/python3 %h/src/ms-llm-proxy/scripts/agy_watcher.py \
   --repo ttyukidaruma/ms-llm-proxy \
   --repo-dir %h/src/ms-llm-proxy \
   --allowed-users ttyukidaruma \
+  --command /agy \
+  --trigger-label agy \
   --interval 30 \
   --max-concurrency 2 \
   --agy-timeout 30m
