@@ -9,7 +9,9 @@ User=foundry-proxy
 Group=foundry-proxy
 UMask=0077
 
-# Load secrets via systemd credentials (preferred, read via CREDENTIALS_DIRECTORY) or protected EnvironmentFile
+# Load secrets via systemd credentials (preferred, read via CREDENTIALS_DIRECTORY) or protected EnvironmentFile.
+# Note: Changing EnvironmentFile or activation-time LoadCredential sources requires `systemctl restart foundry-proxy`;
+# ExecReload (SIGHUP) reloads config.json, TLS certificates, and live-updated credential files visible to the running process.
 EnvironmentFile=-/etc/foundry-proxy/secrets.env
 # LoadCredential=foundry_api_key:/etc/credstore.encrypted/foundry_api_key
 # LoadCredential=entra_client_secret:/etc/credstore.encrypted/entra_client_secret

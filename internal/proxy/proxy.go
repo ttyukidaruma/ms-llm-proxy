@@ -358,7 +358,20 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	start := h.nowFn().UTC()
 	reqID := audit.NewRequestID(start)
 	w.Header().Set("X-Request-Id", reqID)
+	reqAuth := h.foundryAuth
+	var snapBefore foundry.AuthProvider
+	if sp, ok := h.foundryAuth.(foundry.SnapshotProvider); ok {
+		snapBefore = sp.Snapshot()
+	}
 	cfg := h.cfgHolder.Get()
+	if sp, ok := h.foundryAuth.(foundry.SnapshotProvider); ok {
+		snapAfter := sp.Snapshot()
+		if snapBefore != nil {
+			reqAuth = &chainedAuthProvider{primary: snapBefore, fallback: snapAfter}
+		} else {
+			reqAuth = snapAfter
+		}
+	}
 
 	decInflight := h.metrics.IncInflight()
 	defer decInflight()
@@ -617,7 +630,13 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		outReq.Header.Set("Content-Length", strconv.Itoa(len(transformedBody)))
 		outReq.Header.Set("X-Request-Id", reqID)
 
-		if err := h.foundryAuth.ApplyAuth(proxyCtx, outReq, route.ManagedIdentityResource); err != nil {
+		var authErr error
+		if targetAuth, ok := reqAuth.(foundry.TargetAuthProvider); ok {
+			authErr = targetAuth.ApplyAuthForTarget(proxyCtx, outReq, route.ManagedIdentityResource, route.APIKeyEnv)
+		} else {
+			authErr = reqAuth.ApplyAuth(proxyCtx, outReq, route.ManagedIdentityResource)
+		}
+		if authErr != nil {
 			if attempt+1 < maxAttempts {
 				continue
 			}
@@ -1283,4 +1302,34 @@ func writeOpenAIError(w http.ResponseWriter, status int, errType, msg string) {
 			"type":    errType,
 		},
 	})
+}
+
+type chainedAuthProvider struct {
+	primary  foundry.AuthProvider
+	fallback foundry.AuthProvider
+}
+
+func (c *chainedAuthProvider) ApplyAuth(ctx context.Context, req *http.Request, resourceOverride string) error {
+	if err := c.primary.ApplyAuth(ctx, req, resourceOverride); err == nil {
+		return nil
+	}
+	return c.fallback.ApplyAuth(ctx, req, resourceOverride)
+}
+
+func (c *chainedAuthProvider) ApplyAuthForTarget(ctx context.Context, req *http.Request, resourceOverride, apiKeyEnvOverride string) error {
+	if p, ok := c.primary.(foundry.TargetAuthProvider); ok {
+		if err := p.ApplyAuthForTarget(ctx, req, resourceOverride, apiKeyEnvOverride); err == nil {
+			return nil
+		}
+	} else if err := c.primary.ApplyAuth(ctx, req, resourceOverride); err == nil {
+		return nil
+	}
+	if f, ok := c.fallback.(foundry.TargetAuthProvider); ok {
+		return f.ApplyAuthForTarget(ctx, req, resourceOverride, apiKeyEnvOverride)
+	}
+	return c.fallback.ApplyAuth(ctx, req, resourceOverride)
+}
+
+func (c *chainedAuthProvider) CheckReady(ctx context.Context) error {
+	return c.primary.CheckReady(ctx)
 }
