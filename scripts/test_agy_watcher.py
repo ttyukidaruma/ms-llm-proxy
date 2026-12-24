@@ -101,11 +101,15 @@ class CommandDetectionTests(unittest.TestCase):
 
     def test_ignores_code_blocks_inline_code_and_quotes(self) -> None:
         self.assertFalse(aw.has_trigger_command("`/agy` はトリガーコマンドです"))
+        self.assertFalse(aw.has_trigger_command("`foo` /agy は文中コマンドです"))
+        self.assertFalse(aw.has_trigger_command("  ``code`` /agy"))
+        self.assertFalse(aw.has_trigger_command("`line1\n/agy`"))
         self.assertFalse(aw.has_trigger_command("```\n/agy 実行しない\n```"))
         self.assertFalse(aw.has_trigger_command("~~~\n/agy 実行しない\n~~~"))
         self.assertFalse(aw.has_trigger_command("> /agy 引用内のコマンド\n了解しました"))
         # Command outside quote/code still triggers.
         self.assertTrue(aw.has_trigger_command("> /agy 引用\n\n/agy よろしくお願いします"))
+        self.assertTrue(aw.has_trigger_command("`foo` の件\n/agy 修正して"))
 
     def test_ignores_current_and_legacy_bot_markers(self) -> None:
         current = f"/agy 対応完了しました\n\n{aw.BOT_MARKER}"
