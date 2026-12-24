@@ -133,8 +133,10 @@ def strip_non_command_markdown(text: str) -> str:
                 fence_len = 0
 
     cleaned = "\n".join(kept_lines)
-    # Remove inline code spans (`...`, ``...``, etc.).
-    cleaned = re.sub(r"(`+)(?!`)(.*?)(?<!`)\1(?!`)", " ", cleaned, flags=re.DOTALL)
+    # Replace inline code spans (`...`, ``...``, etc.) with a non-whitespace
+    # placeholder so a mid-line command following leading inline code (e.g.
+    # "`foo` /agy") does not become line-leading after stripping.
+    cleaned = re.sub(r"(`+)(?!`)(.*?)(?<!`)\1(?!`)", " [code] ", cleaned, flags=re.DOTALL)
     return cleaned
 
 
