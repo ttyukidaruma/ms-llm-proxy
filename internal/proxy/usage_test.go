@@ -288,3 +288,142 @@ func TestTruncatedSSEStreamStillAccountsTPMAndBudget(t *testing.T) {
 		t.Fatalf("expected 429 TPM after truncated stream deduction, got %d", rec2.Code)
 	}
 }
+
+func TestStreamUsageParserLeadingWhitespaceDoesNotExhaustProbe(t *testing.T) {
+	usageLine := `data: {"id":"chatcmpl-ws","choices":[],"usage":{"prompt_tokens":321,"completion_tokens":45}}` + "\n\n" + "data: [DONE]\n"
+
+	tests := []struct {
+		name   string
+		chunks []string
+		wantOK bool
+		wantSS bool
+	}{
+		{
+			name:   "60 spaces plus split data prefix across 64-byte boundary",
+			chunks: []string{strings.Repeat(" ", 60) + "data", ": " + `{"id":"chatcmpl-ws","choices":[],"usage":{"prompt_tokens":321,"completion_tokens":45}}` + "\n\ndata: [DONE]\n"},
+			wantOK: true,
+			wantSS: true,
+		},
+		{
+			name:   "64 leading spaces before data event",
+			chunks: []string{strings.Repeat(" ", 64), usageLine},
+			wantOK: true,
+			wantSS: true,
+		},
+		{
+			name:   "128 mixed whitespace bytes before event prefix split across chunks",
+			chunks: []string{strings.Repeat(" \t\r\n", 32), "ev", "ent", ": message\n", usageLine},
+			wantOK: true,
+			wantSS: true,
+		},
+		{
+			name:   "leading whitespace before SSE comment line",
+			chunks: []string{strings.Repeat(" ", 80), ": keep-alive\n\n", usageLine},
+			wantOK: true,
+			wantSS: true,
+		},
+		{
+			name:   "leading whitespace before non-SSE JSON",
+			chunks: []string{strings.Repeat(" ", 80), `{"usage":{"prompt_tokens":10,"completion_tokens":5}}`},
+			wantOK: false,
+			wantSS: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewStreamUsageParser("")
+			for _, ch := range tc.chunks {
+				p.Feed([]byte(ch))
+			}
+			p.Finish()
+
+			if p.IsSSE() != tc.wantSS {
+				t.Fatalf("IsSSE()=%v, want %v", p.IsSSE(), tc.wantSS)
+			}
+			u, ok := p.Usage()
+			if ok != tc.wantOK {
+				t.Fatalf("Usage() ok=%v, want %v (usage=%+v)", ok, tc.wantOK, u)
+			}
+			if tc.wantOK && (u.PromptTokens != 321 || u.CompletionTokens != 45) {
+				t.Fatalf("unexpected usage %+v", u)
+			}
+		})
+	}
+}
+
+func TestExtractUsageDetailsSSELeadingComment(t *testing.T) {
+	body := []byte(": keep-alive\n\n" +
+		`data: {"id":"1","choices":[],"usage":{"prompt_tokens":77,"completion_tokens":13}}` + "\n\n" +
+		"data: [DONE]\n")
+
+	u := ExtractUsageDetails("", body)
+	if u.PromptTokens != 77 || u.CompletionTokens != 13 {
+		t.Fatalf("ExtractUsageDetails failed on comment-prefixed SSE without Content-Type: got %+v", u)
+	}
+}
+
+type chunkedReader struct {
+	chunks [][]byte
+	idx    int
+}
+
+func (r *chunkedReader) Read(p []byte) (int, error) {
+	if r.idx >= len(r.chunks) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.chunks[r.idx])
+	r.chunks[r.idx] = r.chunks[r.idx][n:]
+	if len(r.chunks[r.idx]) == 0 {
+		r.idx++
+	}
+	return n, nil
+}
+
+func (r *chunkedReader) Close() error { return nil }
+
+func TestCaptureReadCloserResetsTruncatedWhenSSEDetectedLater(t *testing.T) {
+	src := &chunkedReader{
+		chunks: [][]byte{
+			[]byte("   "), // exceeds maxCapture=2 while mode is still unknown
+			[]byte("da"),
+			[]byte("ta: " + `{"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":8}}` + "\n\ndata: [DONE]\n"),
+		},
+	}
+
+	var (
+		gotData     []byte
+		gotTrunc    bool
+		gotUsage    Usage
+		gotHasUsage bool
+	)
+	rc := newCaptureReadCloser(
+		src,
+		2,     // intentionally tiny so initial unknown chunk marks truncated=true
+		false, // payload capture disabled
+		"",    // no Content-Type hint
+		0,
+		nil,
+		func(captured []byte, _ int64, truncated bool, su Usage, hasSU bool) {
+			gotData = captured
+			gotTrunc = truncated
+			gotUsage = su
+			gotHasUsage = hasSU
+		},
+	)
+	if _, err := io.ReadAll(rc); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(gotData) != 0 {
+		t.Fatalf("expected 0 captured bytes, got %d", len(gotData))
+	}
+	if gotTrunc {
+		t.Fatalf("expected truncated=false after SSE detection with payload capture disabled")
+	}
+	if !gotHasUsage || gotUsage.PromptTokens != 42 || gotUsage.CompletionTokens != 8 {
+		t.Fatalf("unexpected usage: has=%v %+v", gotHasUsage, gotUsage)
+	}
+}

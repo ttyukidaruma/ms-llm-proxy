@@ -1252,8 +1252,9 @@ func (c *captureReadCloser) Read(p []byte) (int, error) {
 					c.truncated = true
 				}
 			}
-		} else if c.buf.Len() > 0 {
+		} else if c.buf.Len() > 0 || c.truncated {
 			c.buf.Reset()
+			c.truncated = false
 		}
 		c.mu.Unlock()
 	}
