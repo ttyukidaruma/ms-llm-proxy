@@ -107,7 +107,7 @@ OpenCode v2（`@opencode/cli`）からは `@ai-sdk/openai-compatible` プロバ�
 ## デプロイ資材・運用ツール
 - `deploy/foundry-proxy.service`: `systemd` ハードニング済みユニットファイル
 - `deploy/Dockerfile`: `distroless/static-debian12:nonroot` マルチステージ Dockerfile
-- `scripts/gemini_watcher.py` / `deploy/gemini-watcher.service`: GitHub Issue / PR 上での許可ユーザによる `@gemini` メンションを監視し、ローカルの Antigravity CLI (`agy`) を自律起動する常駐ウォッチャー（詳細: [docs/gemini_mention_watcher.md](docs/gemini_mention_watcher.md)）
+- `scripts/agy_watcher.py` / `deploy/agy-watcher.service`: GitHub Issue / PR 上での許可ユーザによる `/agy` スラッシュコマンドや `agy` ラベル付与を監視し、ローカルの Antigravity CLI (`agy`) を自律起動する常駐ウォッチャー（詳細: [docs/agy_watcher.md](docs/agy_watcher.md)）
 
 ## ライセンス
 本プロジェクトは [MIT License](LICENSE) のもとで公開されています。
