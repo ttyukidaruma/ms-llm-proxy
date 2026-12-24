@@ -216,6 +216,9 @@ type OIDCConfig struct {
 	DefaultAllowedModels         []string `json:"default_allowed_models"`
 	DefaultMonthlyBudgetUSD      *float64 `json:"default_monthly_budget_usd,omitempty"`
 	DefaultDailyBudgetUSD        *float64 `json:"default_daily_budget_usd,omitempty"`
+	AllowedTenantIDs             []string `json:"allowed_tenant_ids,omitempty"`
+	RequiredAMR                  []string `json:"required_amr,omitempty"`
+	RequiredACR                  []string `json:"required_acr,omitempty"`
 }
 
 // UserConfig defines a statically configured user and their keys/quotas.
@@ -636,6 +639,21 @@ func (c *Config) Validate() error {
 	if c.OIDC.DefaultDailyBudgetUSD != nil {
 		if err := validateNonNegativeAmount(*c.OIDC.DefaultDailyBudgetUSD); err != nil {
 			errs = append(errs, fmt.Errorf("oidc.default_daily_budget_usd %w", err))
+		}
+	}
+	for i, tid := range c.OIDC.AllowedTenantIDs {
+		if strings.TrimSpace(tid) == "" {
+			errs = append(errs, fmt.Errorf("oidc.allowed_tenant_ids[%d] must not be empty", i))
+		}
+	}
+	for i, amr := range c.OIDC.RequiredAMR {
+		if strings.TrimSpace(amr) == "" {
+			errs = append(errs, fmt.Errorf("oidc.required_amr[%d] must not be empty", i))
+		}
+	}
+	for i, acr := range c.OIDC.RequiredACR {
+		if strings.TrimSpace(acr) == "" {
+			errs = append(errs, fmt.Errorf("oidc.required_acr[%d] must not be empty", i))
 		}
 	}
 

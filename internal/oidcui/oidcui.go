@@ -333,9 +333,12 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var claims struct {
-		PreferredUsername string `json:"preferred_username"`
-		Email             string `json:"email"`
-		Subject           string `json:"sub"`
+		PreferredUsername string   `json:"preferred_username"`
+		Email             string   `json:"email"`
+		Subject           string   `json:"sub"`
+		TenantID          string   `json:"tid"`
+		AMR               []string `json:"amr"`
+		ACR               string   `json:"acr"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "claims_parse_failed", "remote="+r.RemoteAddr)
@@ -350,6 +353,29 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to determine immutable user subject", http.StatusUnauthorized)
 		return
 	}
+
+	// ASVS v5.0 Level 3 (V6.5/V6.7, V9.2): Enforce optional Entra ID tenant, AMR, and ACR claim policies.
+	oidcCfg := h.cfgHolder.Get().OIDC
+	if len(oidcCfg.AllowedTenantIDs) > 0 && !containsFoldTrimmed(oidcCfg.AllowedTenantIDs, claims.TenantID) {
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", userID, "", "tenant_not_allowed", "tid="+sanitizeLogToken(claims.TenantID))
+		http.Error(w, "tenant is not permitted by security policy", http.StatusForbidden)
+		return
+	}
+	if len(oidcCfg.RequiredAMR) > 0 {
+		for _, reqMethod := range oidcCfg.RequiredAMR {
+			if !containsFoldTrimmed(claims.AMR, reqMethod) {
+				h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", userID, "", "amr_requirement_unmet", "missing="+sanitizeLogToken(reqMethod))
+				http.Error(w, "authentication method does not meet security policy", http.StatusForbidden)
+				return
+			}
+		}
+	}
+	if len(oidcCfg.RequiredACR) > 0 && !containsExactTrimmed(oidcCfg.RequiredACR, claims.ACR) {
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", userID, "", "acr_requirement_unmet", "acr="+sanitizeLogToken(claims.ACR))
+		http.Error(w, "authentication context class does not meet security policy", http.StatusForbidden)
+		return
+	}
+
 	displayName := firstNonEmpty(claims.PreferredUsername, claims.Email, userID)
 
 	sessionID, err := randomURLToken(32)
@@ -760,6 +786,32 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func containsFoldTrimmed(list []string, target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsExactTrimmed(list []string, target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	for _, item := range list {
+		if strings.TrimSpace(item) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func validatePATLabel(raw string) (string, error) {
