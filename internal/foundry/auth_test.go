@@ -41,7 +41,7 @@ func TestStaticAPIKeyProviderPerTargetAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStaticAPIKeyProvider: %v", err)
 	}
-	if err := p.Reload([]string{"TEST_DEFAULT_KEY", "TEST_EASTUS2_KEY"}); err != nil {
+	if err := p.Reload("TEST_DEFAULT_KEY", []string{"TEST_DEFAULT_KEY", "TEST_EASTUS2_KEY"}); err != nil {
 		t.Fatalf("initial Reload: %v", err)
 	}
 
@@ -64,7 +64,7 @@ func TestStaticAPIKeyProviderPerTargetAndReload(t *testing.T) {
 	// Rotate both keys and reload.
 	t.Setenv("TEST_DEFAULT_KEY", "default-key-v2")
 	t.Setenv("TEST_EASTUS2_KEY", "eastus2-key-v2")
-	if err := p.Reload([]string{"TEST_DEFAULT_KEY", "TEST_EASTUS2_KEY"}); err != nil {
+	if err := p.Reload("TEST_DEFAULT_KEY", []string{"TEST_DEFAULT_KEY", "TEST_EASTUS2_KEY"}); err != nil {
 		t.Fatalf("Reload v2: %v", err)
 	}
 
@@ -77,7 +77,7 @@ func TestStaticAPIKeyProviderPerTargetAndReload(t *testing.T) {
 	}
 
 	// Failed reload (missing secret) must preserve existing keys.
-	if err := p.Reload([]string{"TEST_DEFAULT_KEY", "TEST_MISSING_SECRET_XYZ"}); err == nil {
+	if err := p.Reload("TEST_DEFAULT_KEY", []string{"TEST_DEFAULT_KEY", "TEST_MISSING_SECRET_XYZ"}); err == nil {
 		t.Fatal("expected Reload error for missing secret")
 	}
 	req4, _ := http.NewRequest(http.MethodPost, "https://eastus2.openai.azure.com/openai/v1/chat/completions", nil)
@@ -86,6 +86,146 @@ func TestStaticAPIKeyProviderPerTargetAndReload(t *testing.T) {
 	}
 	if got := req4.Header.Get("api-key"); got != "eastus2-key-v2" {
 		t.Fatalf("expected previous key eastus2-key-v2 preserved, got %q", got)
+	}
+}
+
+func TestStaticAPIKeyProviderDefaultEnvMigration(t *testing.T) {
+	t.Setenv("TEST_OLD_DEFAULT_KEY", "old-default-v1")
+	t.Setenv("TEST_NEW_DEFAULT_KEY", "new-default-v1")
+
+	p, err := NewStaticAPIKeyProvider("TEST_OLD_DEFAULT_KEY")
+	if err != nil {
+		t.Fatalf("NewStaticAPIKeyProvider: %v", err)
+	}
+
+	// Switch default to TEST_NEW_DEFAULT_KEY and retire TEST_OLD_DEFAULT_KEY.
+	t.Setenv("TEST_OLD_DEFAULT_KEY", "")
+	if err := p.Reload("TEST_NEW_DEFAULT_KEY", []string{"TEST_NEW_DEFAULT_KEY"}); err != nil {
+		t.Fatalf("Reload after retiring old default failed: %v", err)
+	}
+	if err := p.CheckReady(context.Background()); err != nil {
+		t.Fatalf("CheckReady after default migration failed: %v", err)
+	}
+
+	// Rotate the new default key while the old startup default remains unset.
+	t.Setenv("TEST_NEW_DEFAULT_KEY", "new-default-v2")
+	if err := p.Reload("TEST_NEW_DEFAULT_KEY", []string{"TEST_NEW_DEFAULT_KEY"}); err != nil {
+		t.Fatalf("Reload v2 after retiring old default failed: %v", err)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, "https://example.openai.azure.com/openai/v1/chat/completions", nil)
+	if err := p.ApplyAuth(context.Background(), req, ""); err != nil {
+		t.Fatalf("ApplyAuth after default migration failed: %v", err)
+	}
+	if got := req.Header.Get("api-key"); got != "new-default-v2" {
+		t.Fatalf("expected new-default-v2, got %q", got)
+	}
+}
+
+func TestStaticAPIKeyProviderStaleCacheMissDoesNotOverwriteReload(t *testing.T) {
+	t.Setenv("TEST_RACE_DEFAULT_KEY", "default-v1")
+
+	p, err := NewStaticAPIKeyProvider("TEST_RACE_DEFAULT_KEY")
+	if err != nil {
+		t.Fatalf("NewStaticAPIKeyProvider: %v", err)
+	}
+
+	missStarted := make(chan struct{})
+	releaseMiss := make(chan struct{})
+	var missCalls atomic.Int32
+
+	p.loadSecret = func(name string) (string, error) {
+		switch name {
+		case "TEST_RACE_DEFAULT_KEY":
+			return "default-v1", nil
+		case "TEST_RACE_TARGET_KEY":
+			if missCalls.Add(1) == 1 {
+				// First call is from the concurrent cache-miss request reading v1.
+				close(missStarted)
+				<-releaseMiss
+				return "target-v1", nil
+			}
+			// Subsequent call is from Reload installing v2.
+			return "target-v2", nil
+		default:
+			return config.LoadSecret(name)
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var missKey string
+	var missErr error
+	go func() {
+		defer wg.Done()
+		req, _ := http.NewRequest(http.MethodPost, "https://example.openai.azure.com/openai/v1/chat/completions", nil)
+		missErr = p.ApplyAuthForTarget(context.Background(), req, "", "TEST_RACE_TARGET_KEY")
+		missKey = req.Header.Get("api-key")
+	}()
+
+	<-missStarted
+
+	// While the cache-miss load is paused holding v1, Reload installs v2.
+	if err := p.Reload("TEST_RACE_DEFAULT_KEY", []string{"TEST_RACE_DEFAULT_KEY", "TEST_RACE_TARGET_KEY"}); err != nil {
+		t.Fatalf("Reload v2 failed: %v", err)
+	}
+
+	// Resume the stale cache-miss load; it must NOT overwrite v2 in cache.
+	close(releaseMiss)
+	wg.Wait()
+	if missErr != nil {
+		t.Fatalf("cache-miss ApplyAuthForTarget failed: %v", missErr)
+	}
+	if missKey != "target-v2" {
+		t.Fatalf("expected rechecked reloaded key target-v2, got %q", missKey)
+	}
+
+	// Subsequent requests must continue observing target-v2.
+	reqAfter, _ := http.NewRequest(http.MethodPost, "https://example.openai.azure.com/openai/v1/chat/completions", nil)
+	if err := p.ApplyAuthForTarget(context.Background(), reqAfter, "", "TEST_RACE_TARGET_KEY"); err != nil {
+		t.Fatalf("ApplyAuthForTarget after race failed: %v", err)
+	}
+	if got := reqAfter.Header.Get("api-key"); got != "target-v2" {
+		t.Fatalf("stale cache-miss overwrote reloaded key: got %q, want target-v2", got)
+	}
+}
+
+func TestStaticAPIKeyProviderSnapshotPreservesRetiredKey(t *testing.T) {
+	t.Setenv("TEST_SNAP_PRIMARY_KEY", "primary-v1")
+	t.Setenv("TEST_SNAP_SECONDARY_KEY", "secondary-v1")
+
+	p, err := NewStaticAPIKeyProvider("TEST_SNAP_PRIMARY_KEY")
+	if err != nil {
+		t.Fatalf("NewStaticAPIKeyProvider: %v", err)
+	}
+	if err := p.Reload("TEST_SNAP_PRIMARY_KEY", []string{"TEST_SNAP_PRIMARY_KEY", "TEST_SNAP_SECONDARY_KEY"}); err != nil {
+		t.Fatalf("initial Reload: %v", err)
+	}
+
+	// Capture snapshot for an in-flight request before SIGHUP retires secondary key.
+	inFlightAuth := p.Snapshot().(TargetAuthProvider)
+
+	// Retire secondary secret and reload with only primary key.
+	t.Setenv("TEST_SNAP_SECONDARY_KEY", "")
+	commit, err := p.StageReload("TEST_SNAP_PRIMARY_KEY", []string{"TEST_SNAP_PRIMARY_KEY"})
+	if err != nil {
+		t.Fatalf("StageReload: %v", err)
+	}
+	commit()
+
+	// In-flight snapshot must still resolve retired secondary key from its pinned generation.
+	reqInFlight, _ := http.NewRequest(http.MethodPost, "https://secondary.openai.azure.com/openai/v1/chat/completions", nil)
+	if err := inFlightAuth.ApplyAuthForTarget(context.Background(), reqInFlight, "", "TEST_SNAP_SECONDARY_KEY"); err != nil {
+		t.Fatalf("in-flight snapshot ApplyAuthForTarget failed: %v", err)
+	}
+	if got := reqInFlight.Header.Get("api-key"); got != "secondary-v1" {
+		t.Fatalf("expected secondary-v1 from pinned snapshot, got %q", got)
+	}
+
+	// New requests must not find the retired key once committed.
+	reqNew, _ := http.NewRequest(http.MethodPost, "https://secondary.openai.azure.com/openai/v1/chat/completions", nil)
+	if err := p.ApplyAuthForTarget(context.Background(), reqNew, "", "TEST_SNAP_SECONDARY_KEY"); err == nil {
+		t.Fatal("expected error for retired key on new generation")
 	}
 }
 

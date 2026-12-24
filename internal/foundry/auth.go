@@ -40,7 +40,22 @@ type TargetAuthProvider interface {
 // KeyReloader is an optional interface implemented by secret-backed AuthProviders
 // to support zero-downtime key rotation on SIGHUP.
 type KeyReloader interface {
-	Reload(envNames []string) error
+	Reload(defaultEnv string, envNames []string) error
+}
+
+// StagedKeyReloader is an optional extension of KeyReloader that preloads and validates
+// replacement credentials before new routes are published, while preserving access to the
+// previous credential generation until the transition is committed.
+type StagedKeyReloader interface {
+	KeyReloader
+	StageReload(defaultEnv string, envNames []string) (commit func(), err error)
+}
+
+// SnapshotProvider is an optional extension of AuthProvider that returns a request-scoped
+// AuthProvider pinned to the current credential generation so in-flight retries and
+// failovers retain access to credentials from their original routing plan across reloads.
+type SnapshotProvider interface {
+	Snapshot() AuthProvider
 }
 
 // NewAuthProvider creates the configured Foundry AuthProvider (api_key or managed_identity).
@@ -55,13 +70,21 @@ func NewAuthProvider(cfg config.FoundryAuthConfig) (AuthProvider, error) {
 	}
 }
 
+// keySnapshot holds an immutable credential generation.
+type keySnapshot struct {
+	gen        uint64
+	defaultEnv string
+	keys       map[string]string
+}
+
 // StaticAPIKeyProvider reads Foundry API keys from systemd CREDENTIALS_DIRECTORY or environment variables,
 // supporting per-target api_key_env overrides and zero-downtime SIGHUP key reload.
 type StaticAPIKeyProvider struct {
-	defaultEnv string
+	loadSecret func(string) (string, error)
 
-	mu   sync.RWMutex
-	keys map[string]string
+	mu     sync.RWMutex
+	gen    uint64
+	active *keySnapshot
 }
 
 // NewStaticAPIKeyProvider loads the default API key from systemd CREDENTIALS_DIRECTORY or envName at startup.
@@ -72,39 +95,146 @@ func NewStaticAPIKeyProvider(envName string) (*StaticAPIKeyProvider, error) {
 		return nil, fmt.Errorf("foundry API key (%s): %w", envName, err)
 	}
 	return &StaticAPIKeyProvider{
-		defaultEnv: envName,
-		keys: map[string]string{
-			envName: val,
+		loadSecret: config.LoadSecret,
+		gen:        1,
+		active: &keySnapshot{
+			gen:        1,
+			defaultEnv: envName,
+			keys: map[string]string{
+				envName: val,
+			},
 		},
 	}, nil
 }
 
-// Reload reloads the default API key and all specified per-target envNames from CREDENTIALS_DIRECTORY / env.
-// If any secret fails to load, previously cached keys remain active without interruption.
-func (p *StaticAPIKeyProvider) Reload(envNames []string) error {
+func (p *StaticAPIKeyProvider) readSecret(envName string) (string, error) {
+	if p.loadSecret != nil {
+		return p.loadSecret(envName)
+	}
+	return config.LoadSecret(envName)
+}
+
+func (p *StaticAPIKeyProvider) currentSnapshot() *keySnapshot {
+	p.mu.RLock()
+	snap := p.active
+	p.mu.RUnlock()
+	return snap
+}
+
+func (p *StaticAPIKeyProvider) loadGeneration(defaultEnv string, envNames []string) (string, map[string]string, error) {
+	defaultEnv = strings.TrimSpace(defaultEnv)
 	targets := make(map[string]struct{}, len(envNames)+1)
-	if p.defaultEnv != "" {
-		targets[p.defaultEnv] = struct{}{}
+	if defaultEnv != "" {
+		targets[defaultEnv] = struct{}{}
 	}
 	for _, name := range envNames {
 		if trimmed := strings.TrimSpace(name); trimmed != "" {
 			targets[trimmed] = struct{}{}
 		}
 	}
+	if len(targets) == 0 {
+		return "", nil, errors.New("reload foundry API keys: no secret names specified")
+	}
 
 	next := make(map[string]string, len(targets))
 	for envName := range targets {
-		val, err := config.LoadSecret(envName)
+		val, err := p.readSecret(envName)
 		if err != nil {
-			return fmt.Errorf("reload foundry API key (%s): %w", envName, err)
+			return "", nil, fmt.Errorf("reload foundry API key (%s): %w", envName, err)
 		}
 		next[envName] = val
 	}
 
+	nextDefault := defaultEnv
+	if nextDefault == "" {
+		cur := p.currentSnapshot()
+		if cur != nil {
+			if _, ok := next[cur.defaultEnv]; ok {
+				nextDefault = cur.defaultEnv
+			}
+		}
+	}
+	return nextDefault, next, nil
+}
+
+// Reload reloads the active default API key and all specified per-target envNames from CREDENTIALS_DIRECTORY / env.
+// It derives targets solely from defaultEnv and envNames (never forcing a retired startup default).
+// If any secret fails to load, previously cached keys remain active without interruption.
+func (p *StaticAPIKeyProvider) Reload(defaultEnv string, envNames []string) error {
+	nextDefault, next, err := p.loadGeneration(defaultEnv, envNames)
+	if err != nil {
+		return err
+	}
+
 	p.mu.Lock()
-	p.keys = next
+	p.gen++
+	p.active = &keySnapshot{
+		gen:        p.gen,
+		defaultEnv: nextDefault,
+		keys:       next,
+	}
 	p.mu.Unlock()
 	return nil
+}
+
+// StageReload preloads and validates the replacement credential set before new routes are published.
+// While staged, both previous-generation and replacement-generation keys are served (with replacement
+// values taking precedence on shared names) so in-flight and newly arriving requests overlap cleanly.
+// Calling the returned commit function drops retired keys from the active generation.
+func (p *StaticAPIKeyProvider) StageReload(defaultEnv string, envNames []string) (func(), error) {
+	nextDefault, next, err := p.loadGeneration(defaultEnv, envNames)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	oldSnap := p.active
+	oldLen := 0
+	if oldSnap != nil {
+		oldLen = len(oldSnap.keys)
+	}
+	merged := make(map[string]string, len(next)+oldLen)
+	if oldSnap != nil {
+		for k, v := range oldSnap.keys {
+			merged[k] = v
+		}
+	}
+	for k, v := range next {
+		merged[k] = v
+	}
+	p.gen++
+	stagedGen := p.gen
+	p.active = &keySnapshot{
+		gen:        stagedGen,
+		defaultEnv: nextDefault,
+		keys:       merged,
+	}
+	p.mu.Unlock()
+
+	var once sync.Once
+	commit := func() {
+		once.Do(func() {
+			p.mu.Lock()
+			if p.gen == stagedGen {
+				p.gen++
+				p.active = &keySnapshot{
+					gen:        p.gen,
+					defaultEnv: nextDefault,
+					keys:       next,
+				}
+			}
+			p.mu.Unlock()
+		})
+	}
+	return commit, nil
+}
+
+// Snapshot returns a request-scoped AuthProvider pinned to the current credential generation.
+func (p *StaticAPIKeyProvider) Snapshot() AuthProvider {
+	return &staticAPIKeySnapshot{
+		parent: p,
+		pinned: p.currentSnapshot(),
+	}
 }
 
 // ApplyAuth attaches the default Foundry api-key header and strips any Authorization header.
@@ -112,12 +242,14 @@ func (p *StaticAPIKeyProvider) ApplyAuth(ctx context.Context, req *http.Request,
 	return p.ApplyAuthForTarget(ctx, req, resourceOverride, "")
 }
 
-// ApplyAuthForTarget attaches the Foundry api-key header for apiKeyEnvOverride (falling back to defaultEnv)
+// ApplyAuthForTarget attaches the Foundry api-key header for apiKeyEnvOverride (falling back to the active default)
 // and strips any Authorization header.
 func (p *StaticAPIKeyProvider) ApplyAuthForTarget(_ context.Context, req *http.Request, _, apiKeyEnvOverride string) error {
 	envName := strings.TrimSpace(apiKeyEnvOverride)
 	if envName == "" {
-		envName = p.defaultEnv
+		if snap := p.currentSnapshot(); snap != nil {
+			envName = snap.defaultEnv
+		}
 	}
 
 	key, err := p.resolveKey(envName)
@@ -130,32 +262,97 @@ func (p *StaticAPIKeyProvider) ApplyAuthForTarget(_ context.Context, req *http.R
 }
 
 func (p *StaticAPIKeyProvider) resolveKey(envName string) (string, error) {
-	p.mu.RLock()
-	val, ok := p.keys[envName]
-	p.mu.RUnlock()
-	if ok && val != "" {
-		return val, nil
+	snap := p.currentSnapshot()
+	if snap != nil {
+		if val, ok := snap.keys[envName]; ok && val != "" {
+			return val, nil
+		}
 	}
 
-	loaded, err := config.LoadSecret(envName)
+	loaded, err := p.readSecret(envName)
 	if err != nil {
 		return "", fmt.Errorf("foundry API key (%s): %w", envName, err)
 	}
+
 	p.mu.Lock()
-	p.keys[envName] = loaded
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	if p.active != nil {
+		if existing, ok := p.active.keys[envName]; ok && existing != "" {
+			return existing, nil
+		}
+		// If a Reload/StageReload advanced the generation while this cache-miss load was in flight,
+		// do not publish the potentially stale value into the newer generation.
+		if snap == nil || p.active.gen != snap.gen {
+			return loaded, nil
+		}
+		updated := make(map[string]string, len(p.active.keys)+1)
+		for k, v := range p.active.keys {
+			updated[k] = v
+		}
+		updated[envName] = loaded
+		p.active = &keySnapshot{
+			gen:        p.active.gen,
+			defaultEnv: p.active.defaultEnv,
+			keys:       updated,
+		}
+	}
 	return loaded, nil
 }
 
-// CheckReady verifies the default static key is loaded.
+// CheckReady verifies the active default static key is loaded.
 func (p *StaticAPIKeyProvider) CheckReady(_ context.Context) error {
-	p.mu.RLock()
-	val := p.keys[p.defaultEnv]
-	p.mu.RUnlock()
-	if val == "" {
+	snap := p.currentSnapshot()
+	if snap == nil || snap.defaultEnv == "" || snap.keys[snap.defaultEnv] == "" {
 		return errors.New("foundry static api key not loaded")
 	}
 	return nil
+}
+
+type staticAPIKeySnapshot struct {
+	parent *StaticAPIKeyProvider
+	pinned *keySnapshot
+}
+
+func (s *staticAPIKeySnapshot) ApplyAuth(ctx context.Context, req *http.Request, resourceOverride string) error {
+	return s.ApplyAuthForTarget(ctx, req, resourceOverride, "")
+}
+
+func (s *staticAPIKeySnapshot) ApplyAuthForTarget(_ context.Context, req *http.Request, _, apiKeyEnvOverride string) error {
+	envName := strings.TrimSpace(apiKeyEnvOverride)
+	if envName == "" {
+		if s.pinned != nil && s.pinned.defaultEnv != "" {
+			envName = s.pinned.defaultEnv
+		} else if cur := s.parent.currentSnapshot(); cur != nil {
+			envName = cur.defaultEnv
+		}
+	}
+
+	var key string
+	if cur := s.parent.currentSnapshot(); cur != nil {
+		if val, ok := cur.keys[envName]; ok && val != "" {
+			key = val
+		}
+	}
+	if key == "" && s.pinned != nil {
+		if val, ok := s.pinned.keys[envName]; ok && val != "" {
+			key = val
+		}
+	}
+	if key == "" {
+		var err error
+		key, err = s.parent.resolveKey(envName)
+		if err != nil {
+			return err
+		}
+	}
+
+	req.Header.Del("Authorization")
+	req.Header.Set("api-key", key)
+	return nil
+}
+
+func (s *staticAPIKeySnapshot) CheckReady(ctx context.Context) error {
+	return s.parent.CheckReady(ctx)
 }
 
 type refreshCall struct {

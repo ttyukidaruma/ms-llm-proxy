@@ -864,7 +864,7 @@ func (c *Config) ResolveModelTargets(model string) ([]ResolvedModelRoute, string
 }
 
 // AllAPIKeyEnvs returns the sorted, deduplicated list of secret env/credential names
-// referenced by foundry.auth.api_key_env and any model mapping or target overrides.
+// actively referenced by foundry.auth.api_key_env and resolved model routes.
 func (c *Config) AllAPIKeyEnvs() []string {
 	if c == nil {
 		return nil
@@ -878,9 +878,16 @@ func (c *Config) AllAPIKeyEnvs() []string {
 	}
 	add(c.Foundry.Auth.APIKeyEnv)
 	for _, m := range c.Foundry.ModelMappings {
-		add(m.APIKeyEnv)
+		if len(m.Targets) == 0 {
+			add(m.APIKeyEnv)
+			continue
+		}
 		for _, tgt := range m.Targets {
-			add(tgt.APIKeyEnv)
+			if strings.TrimSpace(tgt.APIKeyEnv) != "" {
+				add(tgt.APIKeyEnv)
+			} else {
+				add(m.APIKeyEnv)
+			}
 		}
 	}
 	out := make([]string, 0, len(seen))

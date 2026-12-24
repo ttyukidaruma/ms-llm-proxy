@@ -167,7 +167,7 @@ func runServe(args []string, stdout io.Writer) error {
 	}
 	if cfg.Foundry.Auth.Mode == config.FoundryAuthModeAPIKey {
 		if keyReloader, ok := foundryAuth.(foundry.KeyReloader); ok {
-			if err := keyReloader.Reload(cfg.AllAPIKeyEnvs()); err != nil {
+			if err := keyReloader.Reload(cfg.Foundry.Auth.APIKeyEnv, cfg.AllAPIKeyEnvs()); err != nil {
 				_ = auditLogger.Shutdown(context.Background())
 				return fmt.Errorf("preload foundry API keys: %w", err)
 			}
@@ -357,18 +357,55 @@ func reloadAll(configPath string, holder *config.Holder, certReloader *tlsutil.C
 	newCfg, err := config.Load(configPath)
 	if err != nil {
 		auditLogger.LogControl(slog.LevelError, "config_reload", "system", "", "failed", err.Error())
+		// Even when config.Load fails, still attempt to refresh credentials for the currently active config.
+		if activeCfg := holder.Get(); activeCfg != nil && activeCfg.Foundry.Auth.Mode == config.FoundryAuthModeAPIKey {
+			if keyReloader, ok := foundryAuth.(foundry.KeyReloader); ok {
+				envs := activeCfg.AllAPIKeyEnvs()
+				if keyErr := keyReloader.Reload(activeCfg.Foundry.Auth.APIKeyEnv, envs); keyErr != nil {
+					auditLogger.LogControl(slog.LevelError, "foundry_auth_reload", "system", "", "failed", keyErr.Error())
+				} else {
+					auditLogger.LogControl(slog.LevelInfo, "foundry_auth_reload", "system", "", "success", fmt.Sprintf("keys=%d", len(envs)))
+				}
+			}
+		}
 	} else {
-		holder.Store(newCfg)
-		auditLogger.LogControl(slog.LevelInfo, "config_reload", "system", "", "success", fmt.Sprintf("users=%d models=%d", len(newCfg.Users), len(newCfg.Foundry.ModelMappings)))
-	}
-
-	if activeCfg := holder.Get(); activeCfg != nil && activeCfg.Foundry.Auth.Mode == config.FoundryAuthModeAPIKey {
-		if keyReloader, ok := foundryAuth.(foundry.KeyReloader); ok {
-			envs := activeCfg.AllAPIKeyEnvs()
-			if err := keyReloader.Reload(envs); err != nil {
-				auditLogger.LogControl(slog.LevelError, "foundry_auth_reload", "system", "", "failed", err.Error())
-			} else {
-				auditLogger.LogControl(slog.LevelInfo, "foundry_auth_reload", "system", "", "success", fmt.Sprintf("keys=%d", len(envs)))
+		// Stage and validate replacement credentials BEFORE publishing newCfg so routes never
+		// reference unreadable secrets if credential loading fails.
+		var commitKeys func()
+		var keyCount int
+		reloadedKeys := false
+		keysOK := true
+		if newCfg.Foundry.Auth.Mode == config.FoundryAuthModeAPIKey {
+			envs := newCfg.AllAPIKeyEnvs()
+			keyCount = len(envs)
+			if stagedReloader, ok := foundryAuth.(foundry.StagedKeyReloader); ok {
+				commit, keyErr := stagedReloader.StageReload(newCfg.Foundry.Auth.APIKeyEnv, envs)
+				if keyErr != nil {
+					keysOK = false
+					auditLogger.LogControl(slog.LevelError, "foundry_auth_reload", "system", "", "failed", keyErr.Error())
+					auditLogger.LogControl(slog.LevelError, "config_reload", "system", "", "failed", fmt.Sprintf("foundry API key reload failed: %v", keyErr))
+				} else {
+					commitKeys = commit
+					reloadedKeys = true
+				}
+			} else if keyReloader, ok := foundryAuth.(foundry.KeyReloader); ok {
+				if keyErr := keyReloader.Reload(newCfg.Foundry.Auth.APIKeyEnv, envs); keyErr != nil {
+					keysOK = false
+					auditLogger.LogControl(slog.LevelError, "foundry_auth_reload", "system", "", "failed", keyErr.Error())
+					auditLogger.LogControl(slog.LevelError, "config_reload", "system", "", "failed", fmt.Sprintf("foundry API key reload failed: %v", keyErr))
+				} else {
+					reloadedKeys = true
+				}
+			}
+		}
+		if keysOK {
+			holder.Store(newCfg)
+			if commitKeys != nil {
+				commitKeys()
+			}
+			auditLogger.LogControl(slog.LevelInfo, "config_reload", "system", "", "success", fmt.Sprintf("users=%d models=%d", len(newCfg.Users), len(newCfg.Foundry.ModelMappings)))
+			if reloadedKeys {
+				auditLogger.LogControl(slog.LevelInfo, "foundry_auth_reload", "system", "", "success", fmt.Sprintf("keys=%d", keyCount))
 			}
 		}
 	}
