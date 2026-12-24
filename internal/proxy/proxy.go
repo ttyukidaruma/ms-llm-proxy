@@ -565,6 +565,8 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		finalRespBytes     int64
 		finalCaptured      []byte
 		finalTruncated     bool
+		finalStreamUsage   Usage
+		finalHasStreamUse  bool
 		finalErr           string
 		aborted            bool
 		attemptedRetries   int
@@ -711,21 +713,27 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.StatusCode)
 
 		var (
-			capMu        sync.Mutex
-			capturedData []byte
-			totalBytes   int64
-			truncated    bool
+			capMu          sync.Mutex
+			capturedData   []byte
+			totalBytes     int64
+			truncated      bool
+			streamUsage    Usage
+			hasStreamUsage bool
 		)
 		capRC := newCaptureReadCloser(
 			resp.Body,
 			cfg.Server.MaxResponseCaptureBytes,
+			cfg.Audit.EnablePayloadCapture,
+			finalCT,
 			streamIdleTimeout,
 			cancelProxy,
-			func(data []byte, total int64, trunc bool) {
+			func(data []byte, total int64, trunc bool, su Usage, hasSU bool) {
 				capMu.Lock()
 				capturedData = data
 				totalBytes = total
 				truncated = trunc
+				streamUsage = su
+				hasStreamUsage = hasSU
 				capMu.Unlock()
 			},
 		)
@@ -738,6 +746,8 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		finalCaptured = capturedData
 		finalRespBytes = totalBytes
 		finalTruncated = truncated
+		finalStreamUsage = streamUsage
+		finalHasStreamUse = hasStreamUsage
 		capMu.Unlock()
 
 		if writeErr != nil || r.Context().Err() != nil {
@@ -753,7 +763,12 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		aborted = true
 	}
 
-	usage := ExtractUsageDetails(finalCT, finalCaptured)
+	var usage Usage
+	if finalHasStreamUse {
+		usage = finalStreamUsage
+	} else {
+		usage = ExtractUsageDetails(finalCT, finalCaptured)
+	}
 	if totalTokens := usage.PromptTokens + usage.CompletionTokens; totalTokens > 0 && principal.TPMLimit > 0 {
 		h.limiter.RecordTokens(principal.UserID, principal.TPMLimit, totalTokens)
 	}
@@ -1168,11 +1183,13 @@ func (h *Handler) logReject(
 }
 
 type captureReadCloser struct {
-	rc          io.ReadCloser
-	maxCapture  int64
-	idleTimeout time.Duration
-	cancelFn    context.CancelFunc
-	onClose     func(captured []byte, total int64, truncated bool)
+	rc             io.ReadCloser
+	maxCapture     int64
+	capturePayload bool
+	idleTimeout    time.Duration
+	cancelFn       context.CancelFunc
+	usageParser    *StreamUsageParser
+	onClose        func(captured []byte, total int64, truncated bool, streamUsage Usage, hasStreamUsage bool)
 
 	mu        sync.Mutex
 	buf       bytes.Buffer
@@ -1185,16 +1202,20 @@ type captureReadCloser struct {
 func newCaptureReadCloser(
 	rc io.ReadCloser,
 	maxCapture int64,
+	capturePayload bool,
+	contentType string,
 	idleTimeout time.Duration,
 	cancelFn context.CancelFunc,
-	onClose func(captured []byte, total int64, truncated bool),
+	onClose func(captured []byte, total int64, truncated bool, streamUsage Usage, hasStreamUsage bool),
 ) *captureReadCloser {
 	c := &captureReadCloser{
-		rc:          rc,
-		maxCapture:  maxCapture,
-		idleTimeout: idleTimeout,
-		cancelFn:    cancelFn,
-		onClose:     onClose,
+		rc:             rc,
+		maxCapture:     maxCapture,
+		capturePayload: capturePayload,
+		idleTimeout:    idleTimeout,
+		cancelFn:       cancelFn,
+		usageParser:    NewStreamUsageParser(contentType),
+		onClose:        onClose,
 	}
 	if idleTimeout > 0 && cancelFn != nil {
 		c.timer = time.AfterFunc(idleTimeout, cancelFn)
@@ -1210,20 +1231,29 @@ func (c *captureReadCloser) Read(p []byte) (int, error) {
 			c.timer.Reset(c.idleTimeout)
 		}
 		c.total += int64(n)
-		if c.maxCapture <= 0 {
-			c.buf.Write(p[:n])
-		} else {
-			rem := c.maxCapture - int64(c.buf.Len())
-			if rem > 0 {
-				toWrite := int64(n)
-				if toWrite > rem {
-					toWrite = rem
+		if c.usageParser != nil {
+			c.usageParser.Feed(p[:n])
+		}
+		// Skip response buffering when Layer 2 payload capture is disabled and the stream is SSE,
+		// because StreamUsageParser extracts usage incrementally without retaining the full stream.
+		if c.capturePayload || c.usageParser == nil || !c.usageParser.IsSSE() {
+			if c.maxCapture <= 0 {
+				c.buf.Write(p[:n])
+			} else {
+				rem := c.maxCapture - int64(c.buf.Len())
+				if rem > 0 {
+					toWrite := int64(n)
+					if toWrite > rem {
+						toWrite = rem
+						c.truncated = true
+					}
+					c.buf.Write(p[:toWrite])
+				} else {
 					c.truncated = true
 				}
-				c.buf.Write(p[:toWrite])
-			} else {
-				c.truncated = true
 			}
+		} else if c.buf.Len() > 0 {
+			c.buf.Reset()
 		}
 		c.mu.Unlock()
 	}
@@ -1237,12 +1267,18 @@ func (c *captureReadCloser) Close() error {
 		if c.timer != nil {
 			c.timer.Stop()
 		}
+		var streamUsage Usage
+		var hasStreamUsage bool
+		if c.usageParser != nil {
+			c.usageParser.Finish()
+			streamUsage, hasStreamUsage = c.usageParser.Usage()
+		}
 		data := append([]byte(nil), c.buf.Bytes()...)
 		total := c.total
 		truncated := c.truncated
 		c.mu.Unlock()
 		if c.onClose != nil {
-			c.onClose(data, total, truncated)
+			c.onClose(data, total, truncated, streamUsage, hasStreamUsage)
 		}
 	})
 	return err

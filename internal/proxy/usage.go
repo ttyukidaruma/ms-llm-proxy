@@ -1,11 +1,12 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"strings"
 )
+
+const maxSSELineBytes = 4 * 1024 * 1024
 
 // Usage holds token counts extracted from an LLM response or SSE stream.
 type Usage struct {
@@ -60,6 +61,168 @@ type usageEnvelope struct {
 	} `json:"response"`
 }
 
+// StreamUsageParser incrementally parses SSE chunks to extract token usage without
+// requiring the entire response body to remain buffered in memory. Oversized SSE lines
+// (> maxSSELineBytes) are safely skipped so subsequent final usage events are still parsed.
+type StreamUsageParser struct {
+	mode             sseDetectMode
+	lineBuf          []byte
+	skippingLongLine bool
+	usage            Usage
+	found            bool
+}
+
+type sseDetectMode uint8
+
+const (
+	sseModeUnknown sseDetectMode = iota
+	sseModeSSE
+	sseModeNotSSE
+)
+
+// NewStreamUsageParser creates a streaming parser hinted by response Content-Type.
+func NewStreamUsageParser(contentType string) *StreamUsageParser {
+	p := &StreamUsageParser{}
+	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		p.mode = sseModeSSE
+	}
+	return p
+}
+
+// IsSSE reports whether the stream has been identified as Server-Sent Events.
+func (p *StreamUsageParser) IsSSE() bool {
+	return p != nil && p.mode == sseModeSSE
+}
+
+// Feed processes the next chunk of response bytes.
+func (p *StreamUsageParser) Feed(chunk []byte) {
+	if p == nil || len(chunk) == 0 || p.mode == sseModeNotSSE {
+		return
+	}
+
+	if p.mode == sseModeUnknown {
+		p.detectMode(chunk)
+		return
+	}
+
+	p.consumeSSEBytes(chunk)
+}
+
+// Finish flushes any trailing line without a terminating newline.
+func (p *StreamUsageParser) Finish() {
+	if p == nil || p.mode != sseModeSSE {
+		return
+	}
+	if !p.skippingLongLine && len(p.lineBuf) > 0 {
+		p.processSSELine(p.lineBuf)
+	}
+	p.lineBuf = nil
+	p.skippingLongLine = false
+}
+
+// Usage returns the last extracted token usage and whether any usage event was observed.
+func (p *StreamUsageParser) Usage() (Usage, bool) {
+	if p == nil {
+		return Usage{}, false
+	}
+	return p.usage, p.found
+}
+
+func (p *StreamUsageParser) detectMode(chunk []byte) {
+	// Accumulate leading bytes (bounded) until we can distinguish SSE ("data:" / "event:" / ":")
+	// from non-SSE JSON responses (starting with '{' or '[').
+	const probeLimit = 64
+	consumed := len(chunk)
+	if len(p.lineBuf)+consumed > probeLimit {
+		consumed = probeLimit - len(p.lineBuf)
+		if consumed < 0 {
+			consumed = 0
+		}
+	}
+	if consumed > 0 {
+		p.lineBuf = append(p.lineBuf, chunk[:consumed]...)
+	}
+
+	trimmed := bytes.TrimLeft(p.lineBuf, " \t\r\n")
+	if len(trimmed) == 0 {
+		if len(p.lineBuf) >= probeLimit {
+			p.mode = sseModeNotSSE
+			p.lineBuf = nil
+		}
+		return
+	}
+	switch {
+	case bytes.HasPrefix(trimmed, []byte("data:")),
+		bytes.HasPrefix(trimmed, []byte("event:")),
+		trimmed[0] == ':':
+		p.mode = sseModeSSE
+		buffered := p.lineBuf
+		p.lineBuf = nil
+		p.consumeSSEBytes(buffered)
+		if consumed < len(chunk) {
+			p.consumeSSEBytes(chunk[consumed:])
+		}
+	case len(trimmed) < 6 && (bytes.HasPrefix([]byte("data:"), trimmed) || bytes.HasPrefix([]byte("event:"), trimmed)):
+		// Need more bytes before deciding.
+		return
+	default:
+		p.mode = sseModeNotSSE
+		p.lineBuf = nil
+	}
+}
+
+func (p *StreamUsageParser) consumeSSEBytes(data []byte) {
+	for len(data) > 0 {
+		nl := bytes.IndexByte(data, '\n')
+		if nl < 0 {
+			if p.skippingLongLine {
+				return
+			}
+			if len(p.lineBuf)+len(data) > maxSSELineBytes {
+				p.lineBuf = nil
+				p.skippingLongLine = true
+				return
+			}
+			p.lineBuf = append(p.lineBuf, data...)
+			return
+		}
+
+		seg := data[:nl]
+		data = data[nl+1:]
+
+		if p.skippingLongLine {
+			p.skippingLongLine = false
+			continue
+		}
+		if len(p.lineBuf)+len(seg) > maxSSELineBytes {
+			p.lineBuf = nil
+			continue
+		}
+		if len(p.lineBuf) == 0 {
+			p.processSSELine(seg)
+		} else {
+			p.lineBuf = append(p.lineBuf, seg...)
+			p.processSSELine(p.lineBuf)
+			p.lineBuf = p.lineBuf[:0]
+		}
+	}
+}
+
+func (p *StreamUsageParser) processSSELine(rawLine []byte) {
+	line := bytes.TrimSpace(rawLine)
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return
+	}
+	payload := bytes.TrimSpace(line[len("data:"):])
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return
+	}
+	if u, ok := extractUsageFromJSON(payload); ok {
+		p.usage = u
+		p.found = true
+	}
+}
+
 // ExtractUsage extracts prompt/input and completion/output token counts from either
 // JSON responses or SSE streams for both /v1/chat/completions and /v1/responses.
 func ExtractUsage(contentType string, body []byte) (promptTokens, completionTokens int64) {
@@ -84,24 +247,11 @@ func ExtractUsageDetails(contentType string, body []byte) Usage {
 		return u
 	}
 
-	var result Usage
-	scanner := bufio.NewScanner(bytes.NewReader(body))
-	// Allow large SSE data lines (up to 4MB).
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			continue
-		}
-		if u, ok := extractUsageFromJSON([]byte(payload)); ok {
-			result = u
-		}
-	}
-	return result
+	p := NewStreamUsageParser("text/event-stream")
+	p.Feed(body)
+	p.Finish()
+	u, _ := p.Usage()
+	return u
 }
 
 func extractUsageFromJSON(data []byte) (Usage, bool) {
