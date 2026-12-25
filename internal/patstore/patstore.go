@@ -11,6 +11,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"ms-llm-proxy/internal/filelock"
 )
 
 // Record represents a dynamically issued Personal Access Token persisted locally.
@@ -35,13 +37,15 @@ type diskFormat struct {
 	Records []Record `json:"records"`
 }
 
-// Store persists user-issued PATs in a local JSON file with atomic writes and 0600 permissions.
+// Store persists user-issued PATs in a local JSON file with atomic writes,
+// cross-process advisory file locking, and 0600 permissions.
 // Designed for single-instance / Active-Standby deployments.
 type Store struct {
 	path string
 
-	mu      sync.RWMutex
-	byKeyID map[string]Record
+	mu               sync.RWMutex
+	byKeyID          map[string]Record
+	onExternalRevoke func(Record)
 }
 
 // Open initializes or loads an existing PAT store at path.
@@ -59,70 +63,135 @@ func Open(path string) (*Store, error) {
 		byKeyID: make(map[string]Record),
 	}
 
-	data, err := os.ReadFile(path)
+	err := filelock.WithShared(s.lockPath(), func() error {
+		recs, exists, rErr := s.readDiskLocked()
+		if rErr != nil {
+			return rErr
+		}
+		if exists {
+			s.byKeyID = recs
+		}
+		return nil
+	})
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return s, nil
-		}
-		return nil, fmt.Errorf("read patstore %q: %w", path, err)
-	}
-
-	if len(data) > 0 {
-		var df diskFormat
-		if err := json.Unmarshal(data, &df); err != nil {
-			return nil, fmt.Errorf("parse patstore %q: %w", path, err)
-		}
-		for _, rec := range df.Records {
-			s.byKeyID[rec.KeyID] = cloneRecord(rec)
-		}
+		return nil, err
 	}
 
 	return s, nil
 }
 
-// Create persists a new PAT record atomically.
+// Path returns the configured file path of the PAT store (empty if s is nil).
+func (s *Store) Path() string {
+	if s == nil {
+		return ""
+	}
+	return s.path
+}
+
+// SetExternalRevokeHook registers a callback invoked whenever reloading the store
+// from disk observes a PAT that transitioned to revoked externally (e.g. via CLI).
+func (s *Store) SetExternalRevokeHook(fn func(Record)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onExternalRevoke = fn
+	s.mu.Unlock()
+}
+
+// Create persists a new PAT record atomically while coordinating with concurrent writers.
 func (s *Store) Create(rec Record) error {
 	if rec.KeyID == "" || rec.UserID == "" || rec.APIKeySHA256 == "" {
 		return errors.New("patstore.Create: key_id, user_id, and api_key_sha256 are required")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var (
+		newlyRevoked []Record
+		hook         func(Record)
+	)
 
-	if _, exists := s.byKeyID[rec.KeyID]; exists {
-		return fmt.Errorf("patstore: duplicate key_id %q", rec.KeyID)
-	}
-	s.byKeyID[rec.KeyID] = cloneRecord(rec)
-	if err := s.saveLocked(); err != nil {
-		delete(s.byKeyID, rec.KeyID)
+	s.mu.Lock()
+	err := filelock.WithExclusive(s.lockPath(), func() error {
+		next, exists, rErr := s.readDiskLocked()
+		if rErr != nil {
+			return rErr
+		}
+		if !exists {
+			next = cloneRecordMap(s.byKeyID)
+		}
+		newlyRevoked = diffNewlyRevoked(s.byKeyID, next)
+		if _, dup := next[rec.KeyID]; dup {
+			return fmt.Errorf("patstore: duplicate key_id %q", rec.KeyID)
+		}
+		next[rec.KeyID] = cloneRecord(rec)
+		if wErr := s.writeRecordsLocked(next); wErr != nil {
+			return wErr
+		}
+		s.byKeyID = next
+		hook = s.onExternalRevoke
+		return nil
+	})
+	s.mu.Unlock()
+
+	if err != nil {
 		return err
 	}
+	notifyExternalRevokes(hook, newlyRevoked)
 	return nil
 }
 
 // Revoke marks a user's PAT as revoked and persists the change atomically.
 // Returns (true, nil) if revoked, (false, nil) if not found or owned by another user.
 func (s *Store) Revoke(userID, keyID string, now time.Time) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var (
+		revoked      bool
+		newlyRevoked []Record
+		hook         func(Record)
+	)
 
-	rec, ok := s.byKeyID[keyID]
-	if !ok || rec.UserID != userID {
-		return false, nil
-	}
-	if rec.Revoked {
-		return true, nil
-	}
-	prev := rec
-	ts := now.UTC()
-	rec.Revoked = true
-	rec.RevokedAt = &ts
-	s.byKeyID[keyID] = rec
-	if err := s.saveLocked(); err != nil {
-		s.byKeyID[keyID] = prev
+	s.mu.Lock()
+	err := filelock.WithExclusive(s.lockPath(), func() error {
+		next, exists, rErr := s.readDiskLocked()
+		if rErr != nil {
+			return rErr
+		}
+		if !exists {
+			next = cloneRecordMap(s.byKeyID)
+		}
+		newlyRevoked = diffNewlyRevoked(s.byKeyID, next)
+
+		rec, ok := next[keyID]
+		if !ok || rec.UserID != userID {
+			s.byKeyID = next
+			hook = s.onExternalRevoke
+			return nil
+		}
+		if rec.Revoked {
+			s.byKeyID = next
+			hook = s.onExternalRevoke
+			revoked = true
+			return nil
+		}
+
+		ts := now.UTC()
+		rec.Revoked = true
+		rec.RevokedAt = &ts
+		next[keyID] = rec
+		if wErr := s.writeRecordsLocked(next); wErr != nil {
+			return wErr
+		}
+		s.byKeyID = next
+		hook = s.onExternalRevoke
+		revoked = true
+		return nil
+	})
+	s.mu.Unlock()
+
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	notifyExternalRevokes(hook, newlyRevoked)
+	return revoked, nil
 }
 
 // LookupByKeyID returns the PAT record for keyID if present.
@@ -165,32 +234,39 @@ func (s *Store) ListByUser(userID string) []Record {
 	return out
 }
 
-// Reload reloads the PAT store from disk, replacing the in-memory index atomically.
+// Reload reloads the PAT store from disk while holding both the in-process write lock
+// and the cross-process file lock so concurrent mutations cannot be undone by a stale read.
 // If reading or parsing fails, the previous in-memory records remain intact.
 func (s *Store) Reload() error {
 	if s == nil || s.path == "" {
 		return nil
 	}
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+
+	var (
+		newlyRevoked []Record
+		hook         func(Record)
+	)
+
+	s.mu.Lock()
+	err := filelock.WithShared(s.lockPath(), func() error {
+		next, exists, rErr := s.readDiskLocked()
+		if rErr != nil {
+			return rErr
+		}
+		if !exists {
 			return nil
 		}
-		return fmt.Errorf("read patstore %q: %w", s.path, err)
-	}
-	next := make(map[string]Record)
-	if len(data) > 0 {
-		var df diskFormat
-		if err := json.Unmarshal(data, &df); err != nil {
-			return fmt.Errorf("parse patstore %q: %w", s.path, err)
-		}
-		for _, rec := range df.Records {
-			next[rec.KeyID] = cloneRecord(rec)
-		}
-	}
-	s.mu.Lock()
-	s.byKeyID = next
+		newlyRevoked = diffNewlyRevoked(s.byKeyID, next)
+		s.byKeyID = next
+		hook = s.onExternalRevoke
+		return nil
+	})
 	s.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+	notifyExternalRevokes(hook, newlyRevoked)
 	return nil
 }
 
@@ -222,96 +298,208 @@ func (s *Store) ListAll() []Record {
 }
 
 // RevokeByKeyID administratively revokes a PAT by keyID regardless of owner.
-// Returns (true, nil) if found and revoked (or already revoked), (false, nil) if not found.
-func (s *Store) RevokeByKeyID(keyID string, now time.Time) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// Returns (record, true, nil) if found and revoked (or already revoked),
+// (Record{}, false, nil) if not found.
+func (s *Store) RevokeByKeyID(keyID string, now time.Time) (Record, bool, error) {
+	var (
+		target       Record
+		found        bool
+		newlyRevoked []Record
+		hook         func(Record)
+	)
 
-	rec, ok := s.byKeyID[keyID]
-	if !ok {
-		return false, nil
+	s.mu.Lock()
+	err := filelock.WithExclusive(s.lockPath(), func() error {
+		next, exists, rErr := s.readDiskLocked()
+		if rErr != nil {
+			return rErr
+		}
+		if !exists {
+			next = cloneRecordMap(s.byKeyID)
+		}
+		newlyRevoked = diffNewlyRevoked(s.byKeyID, next)
+
+		rec, ok := next[keyID]
+		if !ok {
+			s.byKeyID = next
+			hook = s.onExternalRevoke
+			return nil
+		}
+		if rec.Revoked {
+			s.byKeyID = next
+			hook = s.onExternalRevoke
+			target = cloneRecord(rec)
+			found = true
+			return nil
+		}
+
+		ts := now.UTC()
+		rec.Revoked = true
+		rec.RevokedAt = &ts
+		next[keyID] = rec
+		if wErr := s.writeRecordsLocked(next); wErr != nil {
+			return wErr
+		}
+		s.byKeyID = next
+		hook = s.onExternalRevoke
+		target = cloneRecord(rec)
+		found = true
+		return nil
+	})
+	s.mu.Unlock()
+
+	if err != nil {
+		return Record{}, false, err
 	}
-	if rec.Revoked {
-		return true, nil
-	}
-	prev := rec
-	ts := now.UTC()
-	rec.Revoked = true
-	rec.RevokedAt = &ts
-	s.byKeyID[keyID] = rec
-	if err := s.saveLocked(); err != nil {
-		s.byKeyID[keyID] = prev
-		return false, err
-	}
-	return true, nil
+	notifyExternalRevokes(hook, newlyRevoked)
+	return target, found, nil
 }
 
-// RevokeByUser administratively revokes all active (non-revoked, non-expired) PATs for userID.
-func (s *Store) RevokeByUser(userID string, now time.Time) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// RevokeByUser administratively revokes all active (non-revoked, non-expired) PATs for userID
+// and returns the revoked records sorted by KeyID.
+func (s *Store) RevokeByUser(userID string, now time.Time) ([]Record, error) {
+	var (
+		revoked      []Record
+		newlyRevoked []Record
+		hook         func(Record)
+	)
 
-	ts := now.UTC()
-	prevs := make(map[string]Record)
-	for keyID, rec := range s.byKeyID {
-		if rec.UserID != userID || rec.Revoked {
-			continue
+	s.mu.Lock()
+	err := filelock.WithExclusive(s.lockPath(), func() error {
+		next, exists, rErr := s.readDiskLocked()
+		if rErr != nil {
+			return rErr
 		}
-		if !rec.ExpiresAt.IsZero() && !ts.Before(rec.ExpiresAt) {
-			continue
+		if !exists {
+			next = cloneRecordMap(s.byKeyID)
 		}
-		prevs[keyID] = rec
-		rec.Revoked = true
-		t := ts
-		rec.RevokedAt = &t
-		s.byKeyID[keyID] = rec
-	}
-	if len(prevs) == 0 {
-		return 0, nil
-	}
-	if err := s.saveLocked(); err != nil {
-		for keyID, prev := range prevs {
-			s.byKeyID[keyID] = prev
+		newlyRevoked = diffNewlyRevoked(s.byKeyID, next)
+
+		ts := now.UTC()
+		for keyID, rec := range next {
+			if rec.UserID != userID || rec.Revoked {
+				continue
+			}
+			if !rec.ExpiresAt.IsZero() && !ts.Before(rec.ExpiresAt) {
+				continue
+			}
+			rec.Revoked = true
+			t := ts
+			rec.RevokedAt = &t
+			next[keyID] = rec
+			revoked = append(revoked, cloneRecord(rec))
 		}
-		return 0, err
+		slices.SortFunc(revoked, func(a, b Record) int {
+			if a.KeyID < b.KeyID {
+				return -1
+			}
+			if a.KeyID > b.KeyID {
+				return 1
+			}
+			return 0
+		})
+		if len(revoked) == 0 {
+			s.byKeyID = next
+			hook = s.onExternalRevoke
+			return nil
+		}
+		if wErr := s.writeRecordsLocked(next); wErr != nil {
+			return wErr
+		}
+		s.byKeyID = next
+		hook = s.onExternalRevoke
+		return nil
+	})
+	s.mu.Unlock()
+
+	if err != nil {
+		return nil, err
 	}
-	return len(prevs), nil
+	notifyExternalRevokes(hook, newlyRevoked)
+	return revoked, nil
 }
 
 // Prune removes revoked or expired PAT records whose revocation/expiration timestamp is strictly before olderThan.
 func (s *Store) Prune(olderThan time.Time) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var (
+		removedCount int
+		newlyRevoked []Record
+		hook         func(Record)
+	)
 
-	cutoff := olderThan.UTC()
-	removed := make(map[string]Record)
-	for keyID, rec := range s.byKeyID {
-		shouldPrune := false
-		if rec.Revoked && rec.RevokedAt != nil && rec.RevokedAt.Before(cutoff) {
-			shouldPrune = true
-		} else if !rec.ExpiresAt.IsZero() && rec.ExpiresAt.Before(cutoff) {
-			shouldPrune = true
+	s.mu.Lock()
+	err := filelock.WithExclusive(s.lockPath(), func() error {
+		next, exists, rErr := s.readDiskLocked()
+		if rErr != nil {
+			return rErr
 		}
-		if shouldPrune {
-			removed[keyID] = rec
-			delete(s.byKeyID, keyID)
+		if !exists {
+			next = cloneRecordMap(s.byKeyID)
 		}
-	}
-	if len(removed) == 0 {
-		return 0, nil
-	}
-	if err := s.saveLocked(); err != nil {
-		for keyID, rec := range removed {
-			s.byKeyID[keyID] = rec
+		newlyRevoked = diffNewlyRevoked(s.byKeyID, next)
+
+		cutoff := olderThan.UTC()
+		for keyID, rec := range next {
+			shouldPrune := false
+			if rec.Revoked && rec.RevokedAt != nil && rec.RevokedAt.Before(cutoff) {
+				shouldPrune = true
+			} else if !rec.ExpiresAt.IsZero() && rec.ExpiresAt.Before(cutoff) {
+				shouldPrune = true
+			}
+			if shouldPrune {
+				delete(next, keyID)
+				removedCount++
+			}
 		}
+		if removedCount == 0 {
+			s.byKeyID = next
+			hook = s.onExternalRevoke
+			return nil
+		}
+		if wErr := s.writeRecordsLocked(next); wErr != nil {
+			return wErr
+		}
+		s.byKeyID = next
+		hook = s.onExternalRevoke
+		return nil
+	})
+	s.mu.Unlock()
+
+	if err != nil {
 		return 0, err
 	}
-	return len(removed), nil
+	notifyExternalRevokes(hook, newlyRevoked)
+	return removedCount, nil
 }
 
-func (s *Store) saveLocked() error {
-	recs := make([]Record, 0, len(s.byKeyID))
-	for _, rec := range s.byKeyID {
+func (s *Store) lockPath() string {
+	return s.path + ".lock"
+}
+
+func (s *Store) readDiskLocked() (map[string]Record, bool, error) {
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("read patstore %q: %w", s.path, err)
+	}
+	recs := make(map[string]Record)
+	if len(data) > 0 {
+		var df diskFormat
+		if err := json.Unmarshal(data, &df); err != nil {
+			return nil, false, fmt.Errorf("parse patstore %q: %w", s.path, err)
+		}
+		for _, rec := range df.Records {
+			recs[rec.KeyID] = cloneRecord(rec)
+		}
+	}
+	return recs, true, nil
+}
+
+func (s *Store) writeRecordsLocked(byKeyID map[string]Record) error {
+	recs := make([]Record, 0, len(byKeyID))
+	for _, rec := range byKeyID {
 		recs = append(recs, cloneRecord(rec))
 	}
 	slices.SortFunc(recs, func(a, b Record) int {
@@ -366,6 +554,45 @@ func (s *Store) saveLocked() error {
 		return fmt.Errorf("rename patstore: %w", err)
 	}
 	return nil
+}
+
+func diffNewlyRevoked(prev, next map[string]Record) []Record {
+	var out []Record
+	for keyID, rec := range next {
+		if !rec.Revoked {
+			continue
+		}
+		if prevRec, ok := prev[keyID]; !ok || !prevRec.Revoked {
+			out = append(out, cloneRecord(rec))
+		}
+	}
+	slices.SortFunc(out, func(a, b Record) int {
+		if a.KeyID < b.KeyID {
+			return -1
+		}
+		if a.KeyID > b.KeyID {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+func notifyExternalRevokes(hook func(Record), recs []Record) {
+	if hook == nil {
+		return
+	}
+	for _, rec := range recs {
+		hook(rec)
+	}
+}
+
+func cloneRecordMap(src map[string]Record) map[string]Record {
+	dst := make(map[string]Record, len(src))
+	for k, v := range src {
+		dst[k] = cloneRecord(v)
+	}
+	return dst
 }
 
 func cloneRecord(r Record) Record {

@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -80,7 +82,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  foundry-proxy keygen --user <user_id> --days <valid_days>")
 	fmt.Fprintln(w, "  foundry-proxy pat <list|revoke|revoke-user|prune> --store <pats.json> [flags]")
 	fmt.Fprintln(w, "  foundry-proxy budget <list|reset> --store <budget.json> [flags]")
-	fmt.Fprintln(w, "  foundry-proxy healthcheck --url <https://127.0.0.1:8443/readyz> [--ca-file <ca.pem>] [--timeout 5s]")
+	fmt.Fprintln(w, "  foundry-proxy healthcheck [--url <https://127.0.0.1:8443/readyz>] [--ca-file <ca.pem>] [--server-name <host>] [--client-cert <cert.pem> --client-key <key.pem>] [--timeout 5s]")
 	fmt.Fprintln(w, "  foundry-proxy version")
 }
 
@@ -183,6 +185,7 @@ func runServe(args []string, stdout io.Writer) error {
 			_ = auditLogger.Shutdown(context.Background())
 			return fmt.Errorf("open patstore: %w", err)
 		}
+		attachPATStoreAuditHook(store, auditLogger)
 	}
 
 	foundryAuth, err := foundry.NewAuthProvider(cfg.Foundry.Auth)
@@ -311,7 +314,7 @@ func runServe(args []string, stdout io.Writer) error {
 		fmt.Sprintf("version=%s listen_addr=%s tls=%v failure_mode=%s metrics=%v guardrails=%v",
 			Version, cfg.Server.ListenAddr, cfg.Server.TLS.Enabled, cfg.Audit.FailureMode, cfg.Metrics.Enabled, cfg.Guardrails.Enabled))
 
-	// Watch SIGHUP for zero-downtime config, PAT store, and TLS certificate reload.
+	// Watch SIGHUP for zero-downtime config, PAT store, budget store, and TLS certificate reload.
 	sighupCh := make(chan os.Signal, 1)
 	signal.Notify(sighupCh, syscall.SIGHUP)
 	stopReload := make(chan struct{})
@@ -319,7 +322,7 @@ func runServe(args []string, stdout io.Writer) error {
 		for {
 			select {
 			case <-sighupCh:
-				reloadAll(*configPath, cfgHolder, store, certReloader, auditLogger)
+				reloadAll(*configPath, cfgHolder, store, budgetTracker, certReloader, auditLogger)
 			case <-stopReload:
 				return
 			}
@@ -370,20 +373,62 @@ func runServe(args []string, stdout io.Writer) error {
 	return serveErr
 }
 
-func reloadAll(configPath string, holder *config.Holder, store *patstore.Store, certReloader *tlsutil.CertReloader, auditLogger *audit.Logger) {
+func attachPATStoreAuditHook(store *patstore.Store, auditLogger *audit.Logger) {
+	if store == nil || auditLogger == nil {
+		return
+	}
+	store.SetExternalRevokeHook(func(rec patstore.Record) {
+		auditLogger.LogControl(slog.LevelInfo, "pat_revoked", "admin_cli", rec.KeyID, "success",
+			fmt.Sprintf("source=patstore_reload user_id=%s", rec.UserID))
+	})
+}
+
+func cleanOptionalPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+
+func reloadAll(
+	configPath string,
+	holder *config.Holder,
+	store *patstore.Store,
+	budgetTracker *budget.Tracker,
+	certReloader *tlsutil.CertReloader,
+	auditLogger *audit.Logger,
+) {
 	newCfg, err := config.Load(configPath)
 	if err != nil {
 		auditLogger.LogControl(slog.LevelError, "config_reload", "system", "", "failed", err.Error())
+		newCfg = nil
 	} else {
 		holder.Store(newCfg)
 		auditLogger.LogControl(slog.LevelInfo, "config_reload", "system", "", "success", fmt.Sprintf("users=%d models=%d", len(newCfg.Users), len(newCfg.Foundry.ModelMappings)))
 	}
 
-	if store != nil {
+	curPATPath := cleanOptionalPath(store.Path())
+	if newCfg != nil && cleanOptionalPath(newCfg.OIDC.PATStorePath) != curPATPath {
+		auditLogger.LogControl(slog.LevelError, "patstore_reload", "system", "", "failed",
+			fmt.Sprintf("oidc.pat_store_path changed from %q to %q (restart required)", curPATPath, cleanOptionalPath(newCfg.OIDC.PATStorePath)))
+	} else if store != nil {
 		if err := store.Reload(); err != nil {
 			auditLogger.LogControl(slog.LevelError, "patstore_reload", "system", "", "failed", err.Error())
 		} else {
 			auditLogger.LogControl(slog.LevelInfo, "patstore_reload", "system", "", "success", "")
+		}
+	}
+
+	curBudgetPath := cleanOptionalPath(budgetTracker.Path())
+	if newCfg != nil && cleanOptionalPath(newCfg.Budget.StorePath) != curBudgetPath {
+		auditLogger.LogControl(slog.LevelError, "budget_reload", "system", "", "failed",
+			fmt.Sprintf("budget.store_path changed from %q to %q (restart required)", curBudgetPath, cleanOptionalPath(newCfg.Budget.StorePath)))
+	} else if budgetTracker != nil && curBudgetPath != "" {
+		if err := budgetTracker.Reload(); err != nil {
+			auditLogger.LogControl(slog.LevelError, "budget_reload", "system", "", "failed", err.Error())
+		} else {
+			auditLogger.LogControl(slog.LevelInfo, "budget_reload", "system", "", "success", "")
 		}
 	}
 

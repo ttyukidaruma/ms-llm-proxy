@@ -222,3 +222,66 @@ func TestTrackerPerModelBreakdownPersistenceAndRollover(t *testing.T) {
 		t.Fatalf("expected empty ByModel after monthly rollover, got %+v", snapNext.ByModel)
 	}
 }
+
+func TestCrossInstanceResetPreservesOtherUsersAndReloadAdoptsReset(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "budget.json")
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	proxyTracker, err := Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxyTracker.Record("alice", now, time.UTC, 1000, 0, 500, USDToNanoUSD(5.00)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxyTracker.Record("bob", now, time.UTC, 1000, 0, 500, USDToNanoUSD(2.00)); err != nil {
+		t.Fatal(err)
+	}
+	if err := proxyTracker.Check("alice", now, time.UTC, 100.0, 5.0); !errors.Is(err, ErrDailyBudgetExceeded) {
+		t.Fatalf("expected alice daily budget exceeded before reset, got %v", err)
+	}
+
+	// Simulate CLI opening the same budget store and resetting Alice's daily spend.
+	cliTracker, err := Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := cliTracker.ResetUser("alice", "daily")
+	if err != nil || !found {
+		t.Fatalf("CLI ResetUser failed: found=%v err=%v", found, err)
+	}
+
+	// Before SIGHUP, Bob incurs a new billable request on the running proxy.
+	// Proxy must reread disk under lock so Alice's reset is NOT overwritten and Bob's spend is preserved.
+	if _, err := proxyTracker.Record("bob", now, time.UTC, 500, 0, 250, USDToNanoUSD(1.50)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger Reload (simulating SIGHUP): Alice must now pass daily budget check and Bob must have $3.50.
+	if err := proxyTracker.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if err := proxyTracker.Check("alice", now, time.UTC, 100.0, 5.0); err != nil {
+		t.Fatalf("expected alice allowed after reset + reload, got %v", err)
+	}
+	aliceSnap := proxyTracker.GetSnapshot("alice", now, time.UTC, 100.0, 5.0)
+	if aliceSnap.DailySpentUSD != 0 || math.Abs(aliceSnap.MonthlySpentUSD-5.00) > 1e-9 {
+		t.Fatalf("unexpected alice snapshot after daily reset: %+v", aliceSnap)
+	}
+	bobSnap := proxyTracker.GetSnapshot("bob", now, time.UTC, 100.0, 10.0)
+	if math.Abs(bobSnap.DailySpentUSD-3.50) > 1e-9 || math.Abs(bobSnap.MonthlySpentUSD-3.50) > 1e-9 {
+		t.Fatalf("expected bob spend $3.50 preserved, got %+v", bobSnap)
+	}
+
+	// Corrupt disk file -> Reload must fail and keep previous in-memory ledger intact.
+	if err := os.WriteFile(storePath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := proxyTracker.Reload(); err == nil {
+		t.Fatal("expected Reload to fail on corrupt budget file")
+	}
+	bobSnapAfterErr := proxyTracker.GetSnapshot("bob", now, time.UTC, 100.0, 10.0)
+	if math.Abs(bobSnapAfterErr.MonthlySpentUSD-3.50) > 1e-9 {
+		t.Fatalf("expected in-memory ledger retained after failed Reload, got %+v", bobSnapAfterErr)
+	}
+}
