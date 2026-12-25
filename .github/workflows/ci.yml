@@ -94,3 +94,21 @@ jobs:
 
       - name: Verify live E2E test compilation
         run: go test -tags=live -c -o /dev/null ./internal/proxy
+
+  watcher-scripts:
+    name: Watcher Script Tests (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify Python syntax and unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 --version
+          python3 -m py_compile scripts/agy_watcher.py scripts/test_agy_watcher.py
+          python3 -m unittest discover -s scripts -p "test_*.py" -v

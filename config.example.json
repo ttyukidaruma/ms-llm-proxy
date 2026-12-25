@@ -45,6 +45,7 @@
             "deployment": "foundry-gpt5-eastus2",
             "endpoint": "https://eastus2-resource.openai.azure.com",
             "api_style": "openai_v1",
+            "api_key_env": "FOUNDRY_EASTUS2_API_KEY",
             "priority": 2,
             "weight": 1
           }

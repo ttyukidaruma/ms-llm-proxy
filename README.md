@@ -36,6 +36,7 @@ govulncheck ./...
 ### GitHub Actions 自動検証
 - **CI (`.github/workflows/ci.yml`)**: `main` 向け Pull Request・`main` への push・手動実行時に、`go mod verify` / `go mod tidy -diff`、`gofmt`、`go vet`、`golangci-lint`（`.golangci.yml`）、`go test -race`、ビルドおよび `live` タグのコンパイル検証を自動実行します。
 - **Security Scan (`.github/workflows/security.yml`)**: 毎日 06:00 JST（UTC 21:00）の定期実行、依存ファイル変更 PR、および手動実行時に `govulncheck ./...` と `gosec` 静的セキュリティスキャンを実行します。
+- **CodeRabbit Auto Review (`.github/workflows/coderabbit-auto-review.yml`)**: 30 分ごとにオープンな PR を確認し、CodeRabbit 無料 OSS プランの上限（1 回/時間）に合わせて直近 61 分以内のレビュー実行・進行中ジョブがない場合のみ、未レビューまたはレート制限でスキップされた最古の PR 1 件へ `@coderabbitai review` を自動投稿します（手動実行時は `pr_number` / `dry_run` / `force` 指定可）。利用するには対象リポジトリ限定の Fine-grained PAT（`Pull requests: Read and write`、`Metadata: Read-only` は自動付与）を Actions Secret `CODERABBIT_TRIGGER_TOKEN` に登録してください（CheckRun の参照には `GITHUB_TOKEN` の `checks: read` を使用します）。
 - **Dependabot (`.github/dependabot.yml`)**: Go モジュール・GitHub Actions・Dockerfile の依存アップデートを週次で確認します。
 
 ### 実 Microsoft Foundry 環境に対する E2E スモークテスト
@@ -66,13 +67,18 @@ Foundry プロジェクトエンドポイント（`https://<resource>.services.a
 ### 3. 起動
 ```bash
 export FOUNDRY_API_KEY="<your-foundry-api-key>"
+# config.example.json のセカンダリターゲット (gpt5-secondary) の api_key_env をそのまま利用する場合
+export FOUNDRY_EASTUS2_API_KEY="<your-eastus2-foundry-api-key>"
 ./foundry-proxy serve --config config.json
 ```
+※ すべてのターゲットで単一の Foundry API キーを共有する場合は、`config.json` 内の個別ターゲットの `api_key_env` を削除してください（起動時に `foundry.auth.api_key_env` およびアクティブなルートが参照するすべてのシークレットがプリロードされます）。
 
-### 4. 無停止リロード（設定・TLS 証明書）
+### 4. 無停止リロード（設定・TLS 証明書・動的シークレット）
 ```bash
 kill -HUP <pid>
 ```
+- `SIGHUP` 受信時、新しい設定ファイルが参照するすべての Foundry API キーを事前に検証・読み込みしたうえで設定と鍵を切り替え、失敗時は直前の正常な設定および鍵を維持します。
+- **注意（systemd でのキーローテーション）**: `SIGHUP` による無停止 API キーローテーションが反映されるのは、`CREDENTIALS_DIRECTORY` 配下のファイルなど実行中プロセスから更新後の値を再読込できるシークレット供給方式を使用している場合です。標準の `deploy/foundry-proxy.service` における `EnvironmentFile` や起動時スナップショット型の `LoadCredential` を更新した場合は、`systemctl reload`（`SIGHUP`）ではプロセス環境や起動時のクレデンシャルコピーは更新されないため、`systemctl restart foundry-proxy`（またはローリング再起動）を実施し、対象ターゲットへの疎通確認後に旧キーを失効させてください。
 
 ### 5. OpenCode v2 からの接続設定例（`opencode.json`）
 OpenCode v2（`@opencode/cli`）からは `@ai-sdk/openai-compatible` プロバイダとして接続します（OpenCode 側には個人 PAT のみを渡し、Foundry マスターキーはプロキシ内部に隔離します）。
@@ -103,9 +109,10 @@ OpenCode v2（`@opencode/cli`）からは `@ai-sdk/openai-compatible` プロバ�
 - 社内 CA や検証用 CA の証明書を利用する場合は `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` に CA 証明書パスを指定してください。
 - OpenCode の標準 `build` エージェントはツール定義スキーマを含め 1 リクエスト約 25〜30 KB（7,000〜10,000 トークン規模）と自動タイトル生成リクエストを並列送信するため、Foundry デプロイメント側の **TPM クォータ** を十分に確保してください（クォータ超過時はプロキシが上流 `429` と `Retry-After` を透過し監査記録します）。
 
-## デプロイ資材
+## デプロイ資材・運用ツール
 - `deploy/foundry-proxy.service`: `systemd` ハードニング済みユニットファイル
 - `deploy/Dockerfile`: `distroless/static-debian12:nonroot` マルチステージ Dockerfile
+- `scripts/agy_watcher.py` / `deploy/agy-watcher.service`: GitHub Issue / PR 上での許可ユーザによる `/agy` スラッシュコマンドや `agy` ラベル付与を監視し、ローカルの Antigravity CLI (`agy`) を自律起動する常駐ウォッチャー（詳細: [docs/agy_watcher.md](docs/agy_watcher.md)）
 
 ## ライセンス
 本プロジェクトは [MIT License](LICENSE) のもとで公開されています。
