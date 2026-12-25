@@ -197,6 +197,17 @@ func TestRetryHelpers(t *testing.T) {
 	if d := ParseRetryAfter("-5", now); d != 0 {
 		t.Fatalf("expected 0 for negative Retry-After, got %v", d)
 	}
+	wantClamp := time.Duration(9223372036) * time.Second
+	for _, oversized := range []string{"10000000000", "18446744074", "99999999999999999999999", "+99999999999999999999999"} {
+		if d := ParseRetryAfter(oversized, now); d != wantClamp {
+			t.Fatalf("ParseRetryAfter(%q) = %v, want %v", oversized, d, wantClamp)
+		}
+	}
+	for _, malformed := range []string{"999999999999999999999x", "+999999999999999999999x", "-99999999999999999999999"} {
+		if d := ParseRetryAfter(malformed, now); d != 0 {
+			t.Fatalf("ParseRetryAfter(%q) = %v, want 0", malformed, d)
+		}
+	}
 
 	if d := ComputeBackoff(0, 200, 1000, 0); d != 200*time.Millisecond {
 		t.Fatalf("attempt 0 backoff mismatch: %v", d)

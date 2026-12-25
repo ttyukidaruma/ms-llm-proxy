@@ -427,6 +427,26 @@ func IsRetryableStatus(status int) bool {
 	}
 }
 
+const (
+	maxRetryAfterSeconds  = int64(math.MaxInt64 / time.Second)
+	maxRetryAfterDuration = time.Duration(maxRetryAfterSeconds) * time.Second
+)
+
+func isNonNegativeDecimal(s string) bool {
+	if strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseRetryAfter parses an HTTP Retry-After header (delta-seconds or HTTP-date).
 // Large delta-seconds values are clamped to prevent int64 time.Duration overflow.
 func ParseRetryAfter(val string, now time.Time) time.Duration {
@@ -434,17 +454,16 @@ func ParseRetryAfter(val string, now time.Time) time.Duration {
 	if val == "" {
 		return 0
 	}
-	const maxRetryAfterSeconds = int64(math.MaxInt64 / time.Second)
 	if secs, err := strconv.ParseInt(val, 10, 64); err == nil {
 		if secs <= 0 {
 			return 0
 		}
 		if secs > maxRetryAfterSeconds {
-			return time.Duration(maxRetryAfterSeconds) * time.Second
+			return maxRetryAfterDuration
 		}
 		return time.Duration(secs) * time.Second
-	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(val, "-") {
-		return time.Duration(maxRetryAfterSeconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && isNonNegativeDecimal(val) {
+		return maxRetryAfterDuration
 	}
 	if t, err := http.ParseTime(val); err == nil {
 		d := t.Sub(now)

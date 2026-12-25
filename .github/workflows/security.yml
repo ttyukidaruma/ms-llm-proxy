@@ -13,6 +13,12 @@ on:
       - .golangci.yml
       - .github/workflows/security.yml
       - '**/*fuzz_test.go'
+      - 'internal/auth/**'
+      - 'internal/config/**'
+      - 'internal/guardrail/**'
+      - 'internal/proxy/**'
+      - 'internal/router/**'
+      - 'internal/oidcui/**'
   push:
     branches:
       - main
@@ -22,6 +28,12 @@ on:
       - .golangci.yml
       - .github/workflows/security.yml
       - '**/*fuzz_test.go'
+      - 'internal/auth/**'
+      - 'internal/config/**'
+      - 'internal/guardrail/**'
+      - 'internal/proxy/**'
+      - 'internal/router/**'
+      - 'internal/oidcui/**'
   workflow_dispatch:
 
 permissions:
