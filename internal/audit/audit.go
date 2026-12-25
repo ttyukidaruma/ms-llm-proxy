@@ -191,6 +191,21 @@ type Logger struct {
 // GenesisChainHash is the initial previous-hash value for sequence 1 in a Layer 1 hash chain.
 const GenesisChainHash = "0000000000000000000000000000000000000000000000000000000000000000"
 
+// MinChainHMACKeyBytes is the minimum allowed length in bytes for an audit chain HMAC key.
+const MinChainHMACKeyBytes = 16
+
+// LoadChainHMACKey loads and validates the audit chain HMAC secret from systemd credentials or env.
+func LoadChainHMACKey(envName string) ([]byte, error) {
+	secret, err := config.LoadSecret(envName)
+	if err != nil {
+		return nil, fmt.Errorf("load audit chain HMAC key (%s): %w", envName, err)
+	}
+	if len(secret) < MinChainHMACKeyBytes {
+		return nil, fmt.Errorf("audit chain HMAC key (%s) must be at least %d bytes", envName, MinChainHMACKeyBytes)
+	}
+	return []byte(secret), nil
+}
+
 // New creates and starts a 2-tier Audit Logger.
 func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 	if logger == nil {
@@ -205,14 +220,11 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 		}
 		chainSessionID = hex.EncodeToString(sb[:])
 		if strings.TrimSpace(cfg.ChainHMACKeyEnv) != "" {
-			secret, err := config.LoadSecret(cfg.ChainHMACKeyEnv)
+			var err error
+			hmacKey, err = LoadChainHMACKey(cfg.ChainHMACKeyEnv)
 			if err != nil {
-				return nil, fmt.Errorf("load audit chain HMAC key (%s): %w", cfg.ChainHMACKeyEnv, err)
+				return nil, err
 			}
-			if len(secret) < 16 {
-				return nil, fmt.Errorf("audit chain HMAC key (%s) must be at least 16 bytes", cfg.ChainHMACKeyEnv)
-			}
-			hmacKey = []byte(secret)
 		}
 	}
 	if cfg.EnablePayloadCapture {

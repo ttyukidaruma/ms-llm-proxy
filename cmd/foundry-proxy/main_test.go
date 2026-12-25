@@ -106,6 +106,61 @@ func TestValidateCLI(t *testing.T) {
 	}
 }
 
+func TestValidateCLICheckSecrets(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfgJSON := `{
+		"foundry": {
+			"default_endpoint": "https://example.openai.azure.com",
+			"auth": {"mode": "api_key", "api_key_env": "TEST_VALIDATE_FOUNDRY_KEY"},
+			"model_mappings": {"gpt-5": {"deployment": "d1"}}
+		},
+		"audit": {
+			"enable_payload_capture": false,
+			"enable_hash_chain": true,
+			"chain_hmac_key_env": "TEST_VALIDATE_AUDIT_HMAC_KEY"
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("TEST_VALIDATE_FOUNDRY_KEY", "")
+	t.Setenv("TEST_VALIDATE_AUDIT_HMAC_KEY", "")
+
+	// Offline syntax/structure validation succeeds without runtime secrets.
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"validate", "--config", cfgPath}, &out, &errBuf); err != nil {
+		t.Fatalf("offline validate should succeed, got: %v", err)
+	}
+	if !strings.Contains(out.String(), "hash_chain=true") {
+		t.Fatalf("expected hash_chain=true in validate output, got: %s", out.String())
+	}
+
+	// Preflight with --check-secrets fails when secrets are missing.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"validate", "--config", cfgPath, "--check-secrets"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "TEST_VALIDATE_AUDIT_HMAC_KEY") {
+		t.Fatalf("expected --check-secrets to fail for missing audit HMAC key, got: %v", err)
+	}
+
+	// Preflight fails when audit HMAC key is shorter than 16 bytes.
+	t.Setenv("TEST_VALIDATE_FOUNDRY_KEY", "foundry-secret-value")
+	t.Setenv("TEST_VALIDATE_AUDIT_HMAC_KEY", "too-short")
+	if err := run([]string{"validate", "--config", cfgPath, "--check-secrets"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "at least 16 bytes") {
+		t.Fatalf("expected --check-secrets to reject short audit HMAC key, got: %v", err)
+	}
+
+	// Preflight succeeds when all configured secrets meet requirements.
+	t.Setenv("TEST_VALIDATE_AUDIT_HMAC_KEY", "0123456789abcdef0123456789abcdef")
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"validate", "--config", cfgPath, "--check-secrets"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected --check-secrets to succeed with valid secrets, got: %v", err)
+	}
+}
+
 func TestAuditVerifyCLI(t *testing.T) {
 	dir := t.TempDir()
 	spoolDir := filepath.Join(dir, "spool")
@@ -175,7 +230,7 @@ func TestAuditVerifyCLI(t *testing.T) {
 	}
 }
 
-func TestReloadAllRejectsAuditConfigChanges(t *testing.T) {
+func TestReloadAllAppliesSecurityUpdatesWhenAuditConfigChanges(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
 
@@ -185,7 +240,21 @@ func TestReloadAllRejectsAuditConfigChanges(t *testing.T) {
 			"auth": {"mode": "api_key", "api_key_env": "FOUNDRY_API_KEY"},
 			"model_mappings": {"gpt-5": {"deployment": "d1"}}
 		},
-		"audit": {"enable_payload_capture": false, "enable_hash_chain": false}
+		"audit": {"enable_payload_capture": false, "enable_hash_chain": false},
+		"users": [
+			{
+				"user_id": "alice",
+				"allowed_models": ["gpt-5"],
+				"keys": [
+					{
+						"key_id": "k_alice",
+						"api_key_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+						"expires_at": "2027-03-31T23:59:59Z",
+						"revoked": false
+					}
+				]
+			}
+		]
 	}`
 	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
 		t.Fatal(err)
@@ -203,28 +272,50 @@ func TestReloadAllRejectsAuditConfigChanges(t *testing.T) {
 	}
 	defer func() { _ = al.Shutdown(context.Background()) }()
 
-	// Attempt to enable hash chain and change deployment via SIGHUP: must reject and keep old config.
+	// Revoke a static API key and change deployment while also editing audit.enable_hash_chain:
+	// reloadable security updates MUST still apply, while audit stays at startup config and logs a partial warning.
 	updated := `{
 		"foundry": {
 			"default_endpoint": "https://example.openai.azure.com",
 			"auth": {"mode": "api_key", "api_key_env": "FOUNDRY_API_KEY"},
 			"model_mappings": {"gpt-5": {"deployment": "d2"}}
 		},
-		"audit": {"enable_payload_capture": false, "enable_hash_chain": true}
+		"audit": {"enable_payload_capture": false, "enable_hash_chain": true},
+		"users": [
+			{
+				"user_id": "alice",
+				"allowed_models": ["gpt-5"],
+				"keys": [
+					{
+						"key_id": "k_alice",
+						"api_key_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+						"expires_at": "2027-03-31T23:59:59Z",
+						"revoked": true
+					}
+				]
+			}
+		]
 	}`
 	if err := os.WriteFile(cfgPath, []byte(updated), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	reloadAll(cfgPath, holder, nil, al)
 
-	if r, ok := holder.Get().ResolveModel("gpt-5"); !ok || r.Deployment != "d1" {
-		t.Fatalf("expected old config to remain active when audit settings change on reload, got %+v", r)
+	activeCfg := holder.Get()
+	if r, ok := activeCfg.ResolveModel("gpt-5"); !ok || r.Deployment != "d2" {
+		t.Fatalf("expected updated deployment d2 to apply despite audit edit, got %+v", r)
 	}
-	if holder.Get().Audit.EnableHashChain {
-		t.Fatal("expected holder Audit.EnableHashChain to remain false")
+	if len(activeCfg.Users) != 1 || len(activeCfg.Users[0].Keys) != 1 || !activeCfg.Users[0].Keys[0].Revoked {
+		t.Fatalf("expected static API key revocation to apply despite audit edit, got %+v", activeCfg.Users)
 	}
-	if !strings.Contains(logBuf.String(), `"result":"failed"`) || !strings.Contains(logBuf.String(), "require a process restart") {
-		t.Fatalf("expected failed config_reload mentioning restart requirement, got:\n%s", logBuf.String())
+	if activeCfg.Audit.EnableHashChain {
+		t.Fatal("expected holder Audit.EnableHashChain to remain at startup value (false)")
+	}
+	logText := logBuf.String()
+	for _, want := range []string{`"level":"WARN"`, `"result":"partial"`, "enable_hash_chain", "require a process restart"} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("expected partial config_reload warning containing %q, got:\n%s", want, logText)
+		}
 	}
 }
 
@@ -334,5 +425,81 @@ func TestAuditVerifyCLIOutputErrorsAndPrerequisites(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"chain_sessions": 2`) {
 		t.Fatalf("expected chain_sessions=2 in JSON output, got:\n%s", out.String())
+	}
+}
+
+func TestAuditVerifyCLIKeyRotation(t *testing.T) {
+	dir := t.TempDir()
+	spoolDir := filepath.Join(dir, "spool")
+	logPath := filepath.Join(dir, "rotated.jsonl")
+
+	t.Setenv("TEST_CLI_HMAC_V1", "cli-rotation-key-v1-0123456789ab")
+	t.Setenv("TEST_CLI_HMAC_V2", "cli-rotation-key-v2-fedcba987654")
+
+	var combined bytes.Buffer
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	for i, keyEnv := range []string{"TEST_CLI_HMAC_V1", "TEST_CLI_HMAC_V2"} {
+		al, err := audit.New(config.AuditConfig{
+			EnablePayloadCapture: true,
+			PayloadSpoolDir:      spoolDir,
+			FailureMode:          config.FailureModeStrictFailClosed,
+			EnableHashChain:      true,
+			ChainHMACKeyEnv:      keyEnv,
+		}, slog.New(slog.NewJSONHandler(&combined, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqID := audit.NewRequestID(now.Add(time.Duration(i) * time.Second))
+		if err := al.Record(audit.DataPlaneEntry{
+			Timestamp:       now.Add(time.Duration(i) * time.Second),
+			RequestID:       reqID,
+			UserID:          "alice",
+			KeyID:           "k_1",
+			EndpointPath:    "/v1/chat/completions",
+			ModelRequested:  "gpt-5",
+			ModelDeployment: "dep-gpt5",
+			APIStyle:        config.APIStyleOpenAIV1,
+			StatusCode:      200,
+			Outcome:         "ok",
+		}, &audit.PayloadRecord{
+			RequestID:       reqID,
+			Timestamp:       now.Add(time.Duration(i) * time.Second),
+			UserID:          "alice",
+			KeyID:           "k_1",
+			EndpointPath:    "/v1/chat/completions",
+			ModelRequested:  "gpt-5",
+			ModelDeployment: "dep-gpt5",
+			RequestBody:     `{"model":"gpt-5"}`,
+			ResponseStatus:  200,
+			ResponseBody:    `{"ok":true}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := al.Shutdown(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(logPath, combined.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both comma-separated and repeated --chain-hmac-key-env forms must pass.
+	for _, args := range [][]string{
+		{"audit-verify", "--log", logPath, "--spool-dir", spoolDir, "--check-orphans", "--verify-chain", "--allow-chain-restart", "--chain-hmac-key-env", "TEST_CLI_HMAC_V2,TEST_CLI_HMAC_V1", "--json"},
+		{"audit-verify", "--log", logPath, "--spool-dir", spoolDir, "--check-orphans", "--verify-chain", "--allow-chain-restart", "--chain-hmac-key-env", "TEST_CLI_HMAC_V2", "--chain-hmac-key-env", "TEST_CLI_HMAC_V1", "--json"},
+	} {
+		var out, errBuf bytes.Buffer
+		if err := run(args, &out, &errBuf); err != nil {
+			t.Fatalf("audit-verify rotation (%v) failed: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		if !strings.Contains(out.String(), `"chain_sessions": 2`) || !strings.Contains(out.String(), `"verified_payloads": 2`) {
+			t.Fatalf("unexpected rotation output:\n%s", out.String())
+		}
+	}
+
+	// Trailing comma / empty credential name must fail.
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"audit-verify", "--log", logPath, "--verify-chain", "--chain-hmac-key-env", "TEST_CLI_HMAC_V2,"}, &out, &errBuf); err == nil {
+		t.Fatal("expected error for empty credential name in --chain-hmac-key-env")
 	}
 }

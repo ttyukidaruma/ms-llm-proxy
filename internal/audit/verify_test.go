@@ -497,3 +497,192 @@ func TestVerifyProcessRestartSessionsAndSharedSpool(t *testing.T) {
 		t.Fatalf("expected chain_session_reused issue, got %+v", repReused.Issues)
 	}
 }
+
+func TestVerifyPreservesLiteralSpoolDirPath(t *testing.T) {
+	base := t.TempDir()
+	trimmedDir := filepath.Join(base, "payloads")
+	literalDir := filepath.Join(base, "payloads ")
+	if err := os.MkdirAll(trimmedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Put an unrelated orphan in the trimmed path so inspecting the wrong dir fails loudly.
+	if err := os.WriteFile(filepath.Join(trimmedDir, "wrong_spool.json.gz"), []byte("wrong"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	al, err := New(config.AuditConfig{
+		EnablePayloadCapture: true,
+		PayloadSpoolDir:      literalDir,
+		FailureMode:          config.FailureModeStrictFailClosed,
+	}, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatalf("audit.New: %v", err)
+	}
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reqID := NewRequestID(now)
+	if err := al.Record(DataPlaneEntry{
+		Timestamp:       now,
+		RequestID:       reqID,
+		UserID:          "alice",
+		KeyID:           "k_1",
+		EndpointPath:    "/v1/chat/completions",
+		ModelRequested:  "gpt-5",
+		ModelDeployment: "dep-gpt5",
+		APIStyle:        config.APIStyleOpenAIV1,
+		StatusCode:      200,
+		Outcome:         "ok",
+	}, &PayloadRecord{
+		RequestID:       reqID,
+		Timestamp:       now,
+		UserID:          "alice",
+		KeyID:           "k_1",
+		EndpointPath:    "/v1/chat/completions",
+		ModelRequested:  "gpt-5",
+		ModelDeployment: "dep-gpt5",
+		RequestBody:     `{"model":"gpt-5"}`,
+		ResponseStatus:  200,
+		ResponseBody:    `{"ok":true}`,
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	if err := al.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	rep, err := Verify(strings.NewReader(logBuf.String()), VerifyOptions{
+		SpoolDir:     literalDir,
+		CheckOrphans: true,
+	})
+	if err != nil {
+		t.Fatalf("Verify literal spool dir: %v", err)
+	}
+	if !rep.OK() || rep.VerifiedPayloads != 1 || len(rep.OrphanFiles) != 0 {
+		t.Fatalf("expected clean verification against literal spool dir %q, got %+v", literalDir, rep)
+	}
+}
+
+func TestVerifyHMACKeyRotationAcrossSessions(t *testing.T) {
+	spoolDir := t.TempDir()
+	keyV1 := "hmac-rotation-key-v1-0123456789ab"
+	keyV2 := "hmac-rotation-key-v2-fedcba987654"
+	t.Setenv("TEST_AUDIT_KEY_V1", keyV1)
+	t.Setenv("TEST_AUDIT_KEY_V2", keyV2)
+
+	var combinedLog bytes.Buffer
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	emitRun := func(keyEnv string, offset time.Duration) {
+		al, err := New(config.AuditConfig{
+			EnablePayloadCapture: true,
+			PayloadSpoolDir:      spoolDir,
+			FailureMode:          config.FailureModeStrictFailClosed,
+			EnableHashChain:      true,
+			ChainHMACKeyEnv:      keyEnv,
+		}, slog.New(slog.NewJSONHandler(&combinedLog, nil)))
+		if err != nil {
+			t.Fatalf("audit.New(%s): %v", keyEnv, err)
+		}
+		al.LogControl(slog.LevelInfo, "server_start", "system", "", "success", keyEnv)
+		reqID := NewRequestID(now.Add(offset))
+		if err := al.Record(DataPlaneEntry{
+			Timestamp:       now.Add(offset),
+			RequestID:       reqID,
+			UserID:          "alice",
+			KeyID:           "k_1",
+			EndpointPath:    "/v1/chat/completions",
+			ModelRequested:  "gpt-5",
+			ModelDeployment: "dep-gpt5",
+			APIStyle:        config.APIStyleOpenAIV1,
+			StatusCode:      200,
+			Outcome:         "ok",
+		}, &PayloadRecord{
+			RequestID:       reqID,
+			Timestamp:       now.Add(offset),
+			UserID:          "alice",
+			KeyID:           "k_1",
+			EndpointPath:    "/v1/chat/completions",
+			ModelRequested:  "gpt-5",
+			ModelDeployment: "dep-gpt5",
+			RequestBody:     `{"model":"gpt-5"}`,
+			ResponseStatus:  200,
+			ResponseBody:    `{"ok":true}`,
+		}); err != nil {
+			t.Fatalf("Record(%s): %v", keyEnv, err)
+		}
+		if err := al.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown(%s): %v", keyEnv, err)
+		}
+	}
+
+	emitRun("TEST_AUDIT_KEY_V1", 0)
+	emitRun("TEST_AUDIT_KEY_V2", time.Second)
+
+	// Single key fails because session 1 used keyV1 and session 2 used keyV2.
+	repSingle, err := Verify(strings.NewReader(combinedLog.String()), VerifyOptions{
+		SpoolDir:            spoolDir,
+		CheckOrphans:        true,
+		VerifyChain:         true,
+		AllowSessionRestart: true,
+		ChainHMACKey:        []byte(keyV2),
+	})
+	if err != nil {
+		t.Fatalf("Verify single key: %v", err)
+	}
+	if repSingle.OK() {
+		t.Fatalf("expected single key verification to fail across key rotation, got %+v", repSingle)
+	}
+
+	// Candidate key list with AllowSessionRestart verifies both sessions and shared spool in one run.
+	repRotated, err := Verify(strings.NewReader(combinedLog.String()), VerifyOptions{
+		SpoolDir:            spoolDir,
+		CheckOrphans:        true,
+		VerifyChain:         true,
+		AllowSessionRestart: true,
+		ChainHMACKeys:       [][]byte{[]byte(keyV2), []byte(keyV1)},
+	})
+	if err != nil {
+		t.Fatalf("Verify rotated keys: %v", err)
+	}
+	if !repRotated.OK() || repRotated.ChainSessions != 2 || repRotated.VerifiedChainEntries != 4 || repRotated.VerifiedPayloads != 2 {
+		t.Fatalf("expected clean rotated-key verification, got %+v", repRotated)
+	}
+
+	// Switching keys mid-session (same chain_session_id) must be rejected.
+	lines := strings.Split(strings.TrimSpace(combinedLog.String()), "\n")
+	var line2 map[string]any
+	dec := json.NewDecoder(strings.NewReader(lines[1]))
+	dec.UseNumber()
+	if err := dec.Decode(&line2); err != nil {
+		t.Fatal(err)
+	}
+	resignedHash, err := ComputeChainHash(line2, []byte(keyV2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line2["chain_hash"] = resignedHash
+	resignedLine2, err := json.Marshal(line2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	midSessionSwitch := lines[0] + "\n" + string(resignedLine2) + "\n"
+	repMidSwitch, err := Verify(strings.NewReader(midSessionSwitch), VerifyOptions{
+		VerifyChain:         true,
+		AllowSessionRestart: true,
+		ChainHMACKeys:       [][]byte{[]byte(keyV2), []byte(keyV1)},
+	})
+	if err != nil {
+		t.Fatalf("Verify mid-session switch: %v", err)
+	}
+	if repMidSwitch.OK() || len(repMidSwitch.Issues) != 1 || repMidSwitch.Issues[0].Category != "chain_hash_mismatch" {
+		t.Fatalf("expected mid-session key switch to fail with chain_hash_mismatch, got %+v", repMidSwitch)
+	}
+
+	// Empty key inside ChainHMACKeys must be rejected.
+	if _, err := Verify(strings.NewReader(combinedLog.String()), VerifyOptions{
+		VerifyChain:   true,
+		ChainHMACKeys: [][]byte{[]byte(keyV2), nil},
+	}); err == nil {
+		t.Fatal("expected error when ChainHMACKeys contains an empty key")
+	}
+}

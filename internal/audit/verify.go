@@ -26,6 +26,9 @@ type VerifyOptions struct {
 	VerifyChain         bool
 	AllowSessionRestart bool
 	ChainHMACKey        []byte
+	// ChainHMACKeys lists candidate HMAC keys for key-rotation verification across sessions.
+	// Each session pins to the first matching candidate key and must use that key consistently.
+	ChainHMACKeys [][]byte
 }
 
 // VerifyIssue describes a single integrity, tamper, or corruption finding.
@@ -60,6 +63,22 @@ type chainVerifyState struct {
 	seenSessions map[string]struct{}
 	expectedSeq  uint64
 	expectedPrev string
+	activeKey    []byte
+	activeKeySet bool
+}
+
+func collectChainHMACKeys(opts VerifyOptions) ([][]byte, error) {
+	var keys [][]byte
+	if len(opts.ChainHMACKey) > 0 {
+		keys = append(keys, opts.ChainHMACKey)
+	}
+	for i, k := range opts.ChainHMACKeys {
+		if len(k) == 0 {
+			return nil, fmt.Errorf("chain_hmac_keys[%d] must not be empty", i)
+		}
+		keys = append(keys, k)
+	}
+	return keys, nil
 }
 
 // Verify checks Layer 1 JSONL audit logs against Layer 2 .json.gz spool files and/or
@@ -69,11 +88,15 @@ func Verify(logReader io.Reader, opts VerifyOptions) (*VerifyReport, error) {
 		return nil, errors.New("log reader must not be nil")
 	}
 
-	spoolDir := strings.TrimSpace(opts.SpoolDir)
-	if opts.CheckOrphans && spoolDir == "" {
+	hasSpoolDir := strings.TrimSpace(opts.SpoolDir) != ""
+	if opts.CheckOrphans && !hasSpoolDir {
 		return nil, errors.New("spool_dir is required when check_orphans is enabled")
 	}
-	if !opts.VerifyChain && len(opts.ChainHMACKey) > 0 {
+	hmacKeys, err := collectChainHMACKeys(opts)
+	if err != nil {
+		return nil, err
+	}
+	if !opts.VerifyChain && len(hmacKeys) > 0 {
 		return nil, errors.New("verify_chain must be enabled when chain_hmac_key is provided")
 	}
 	if !opts.VerifyChain && opts.AllowSessionRestart {
@@ -81,11 +104,10 @@ func Verify(logReader io.Reader, opts VerifyOptions) (*VerifyReport, error) {
 	}
 
 	var spoolRoot *os.Root
-	if spoolDir != "" {
-		var err error
-		spoolRoot, err = os.OpenRoot(spoolDir)
+	if hasSpoolDir {
+		spoolRoot, err = os.OpenRoot(opts.SpoolDir)
 		if err != nil {
-			return nil, fmt.Errorf("open spool dir %q: %w", spoolDir, err)
+			return nil, fmt.Errorf("open spool dir %q: %w", opts.SpoolDir, err)
 		}
 		defer func() { _ = spoolRoot.Close() }()
 	}
@@ -110,7 +132,7 @@ func Verify(logReader io.Reader, opts VerifyOptions) (*VerifyReport, error) {
 			trimmed := bytes.TrimSpace(rawLine)
 			if len(trimmed) > 0 {
 				report.TotalLines++
-				verifyLine(trimmed, lineNum, opts, spoolRoot, report, referenced, &chainState)
+				verifyLine(trimmed, lineNum, opts, hmacKeys, spoolRoot, report, referenced, &chainState)
 			}
 		}
 		if errors.Is(err, io.EOF) {
@@ -126,7 +148,7 @@ func Verify(logReader io.Reader, opts VerifyOptions) (*VerifyReport, error) {
 	}
 
 	if opts.CheckOrphans {
-		orphans, err := findOrphanSpoolFiles(spoolRoot, spoolDir, referenced)
+		orphans, err := findOrphanSpoolFiles(spoolRoot, opts.SpoolDir, referenced)
 		if err != nil {
 			return nil, err
 		}
@@ -140,6 +162,7 @@ func verifyLine(
 	trimmed []byte,
 	lineNum int,
 	opts VerifyOptions,
+	hmacKeys [][]byte,
 	spoolRoot *os.Root,
 	report *VerifyReport,
 	referenced map[string]struct{},
@@ -181,7 +204,7 @@ func verifyLine(
 	}
 
 	if opts.VerifyChain {
-		verifyChainEntry(fields, lineNum, reqID, opts, report, chainState)
+		verifyChainEntry(fields, lineNum, reqID, opts, hmacKeys, report, chainState)
 	}
 
 	if eventType != "llm_request" {
@@ -229,6 +252,7 @@ func verifyChainEntry(
 	lineNum int,
 	reqID string,
 	opts VerifyOptions,
+	hmacKeys [][]byte,
 	report *VerifyReport,
 	state *chainVerifyState,
 ) {
@@ -267,6 +291,8 @@ func verifyChainEntry(
 		if sessionID != "" {
 			state.seenSessions[sessionID] = struct{}{}
 		}
+		state.activeKey = nil
+		state.activeKeySet = false
 		report.ChainSessions = 1
 	} else if sessionID != state.currentSess {
 		_, reused := state.seenSessions[sessionID]
@@ -276,6 +302,8 @@ func verifyChainEntry(
 			state.seenSessions[sessionID] = struct{}{}
 			state.expectedSeq = 1
 			state.expectedPrev = GenesisChainHash
+			state.activeKey = nil
+			state.activeKeySet = false
 			report.ChainSessions++
 		} else {
 			sessionOK = false
@@ -324,7 +352,7 @@ func verifyChainEntry(
 		})
 	}
 
-	wantHash, err := ComputeChainHash(fields, opts.ChainHMACKey)
+	hashOK, err := verifyChainEntryHash(fields, gotHash, hmacKeys, state)
 	if err != nil {
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
@@ -334,7 +362,7 @@ func verifyChainEntry(
 		})
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) != 1 {
+	if !hashOK {
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
 			RequestID: reqID,
@@ -347,6 +375,42 @@ func verifyChainEntry(
 
 	state.expectedSeq = seqNum + 1
 	state.expectedPrev = gotHash
+}
+
+func verifyChainEntryHash(fields map[string]any, gotHash string, hmacKeys [][]byte, state *chainVerifyState) (bool, error) {
+	if len(hmacKeys) == 0 {
+		wantHash, err := ComputeChainHash(fields, nil)
+		if err != nil {
+			return false, err
+		}
+		return subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) == 1, nil
+	}
+	if len(hmacKeys) == 1 {
+		wantHash, err := ComputeChainHash(fields, hmacKeys[0])
+		if err != nil {
+			return false, err
+		}
+		return subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) == 1, nil
+	}
+	if state.activeKeySet {
+		wantHash, err := ComputeChainHash(fields, state.activeKey)
+		if err != nil {
+			return false, err
+		}
+		return subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) == 1, nil
+	}
+	for _, k := range hmacKeys {
+		wantHash, err := ComputeChainHash(fields, k)
+		if err != nil {
+			return false, err
+		}
+		if subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) == 1 {
+			state.activeKey = k
+			state.activeKeySet = true
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func verifyPayloadFile(spoolRoot *os.Root, cleanRel, expectedSHA, expectedReqID string, lineNum int, report *VerifyReport) {
