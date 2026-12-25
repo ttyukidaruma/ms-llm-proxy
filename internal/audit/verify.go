@@ -21,10 +21,11 @@ import (
 
 // VerifyOptions controls Layer 1 / Layer 2 audit verification behavior.
 type VerifyOptions struct {
-	SpoolDir     string
-	CheckOrphans bool
-	VerifyChain  bool
-	ChainHMACKey []byte
+	SpoolDir            string
+	CheckOrphans        bool
+	VerifyChain         bool
+	AllowSessionRestart bool
+	ChainHMACKey        []byte
 }
 
 // VerifyIssue describes a single integrity, tamper, or corruption finding.
@@ -43,6 +44,7 @@ type VerifyReport struct {
 	ControlEvents        int           `json:"control_events"`
 	VerifiedPayloads     int           `json:"verified_payloads"`
 	VerifiedChainEntries int           `json:"verified_chain_entries"`
+	ChainSessions        int           `json:"chain_sessions,omitempty"`
 	OrphanFiles          []string      `json:"orphan_files,omitempty"`
 	Issues               []VerifyIssue `json:"issues,omitempty"`
 }
@@ -52,6 +54,14 @@ func (r *VerifyReport) OK() bool {
 	return len(r.Issues) == 0 && len(r.OrphanFiles) == 0
 }
 
+type chainVerifyState struct {
+	started      bool
+	currentSess  string
+	seenSessions map[string]struct{}
+	expectedSeq  uint64
+	expectedPrev string
+}
+
 // Verify checks Layer 1 JSONL audit logs against Layer 2 .json.gz spool files and/or
 // verifies the optional Layer 1 cryptographic hash/HMAC chain.
 func Verify(logReader io.Reader, opts VerifyOptions) (*VerifyReport, error) {
@@ -59,10 +69,34 @@ func Verify(logReader io.Reader, opts VerifyOptions) (*VerifyReport, error) {
 		return nil, errors.New("log reader must not be nil")
 	}
 
+	spoolDir := strings.TrimSpace(opts.SpoolDir)
+	if opts.CheckOrphans && spoolDir == "" {
+		return nil, errors.New("spool_dir is required when check_orphans is enabled")
+	}
+	if !opts.VerifyChain && len(opts.ChainHMACKey) > 0 {
+		return nil, errors.New("verify_chain must be enabled when chain_hmac_key is provided")
+	}
+	if !opts.VerifyChain && opts.AllowSessionRestart {
+		return nil, errors.New("verify_chain must be enabled when allow_session_restart is set")
+	}
+
+	var spoolRoot *os.Root
+	if spoolDir != "" {
+		var err error
+		spoolRoot, err = os.OpenRoot(spoolDir)
+		if err != nil {
+			return nil, fmt.Errorf("open spool dir %q: %w", spoolDir, err)
+		}
+		defer func() { _ = spoolRoot.Close() }()
+	}
+
 	report := &VerifyReport{}
 	referenced := make(map[string]struct{})
-	var expectedSeq uint64 = 1
-	expectedPrev := GenesisChainHash
+	chainState := chainVerifyState{
+		seenSessions: make(map[string]struct{}),
+		expectedSeq:  1,
+		expectedPrev: GenesisChainHash,
+	}
 
 	br := bufio.NewReaderSize(logReader, 64*1024)
 	lineNum := 0
@@ -71,19 +105,28 @@ func Verify(logReader io.Reader, opts VerifyOptions) (*VerifyReport, error) {
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("read audit log line %d: %w", lineNum+1, err)
 		}
-		trimmed := bytes.TrimSpace(rawLine)
-		if len(trimmed) > 0 {
+		if len(rawLine) > 0 {
 			lineNum++
-			report.TotalLines++
-			verifyLine(trimmed, lineNum, opts, report, referenced, &expectedSeq, &expectedPrev)
+			trimmed := bytes.TrimSpace(rawLine)
+			if len(trimmed) > 0 {
+				report.TotalLines++
+				verifyLine(trimmed, lineNum, opts, spoolRoot, report, referenced, &chainState)
+			}
 		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
 	}
 
-	if opts.CheckOrphans && strings.TrimSpace(opts.SpoolDir) != "" {
-		orphans, err := findOrphanSpoolFiles(opts.SpoolDir, referenced)
+	if opts.VerifyChain && report.TotalLines == 0 {
+		report.Issues = append(report.Issues, VerifyIssue{
+			Category: "empty_log",
+			Message:  "verify_chain requested but audit log contains no entries",
+		})
+	}
+
+	if opts.CheckOrphans {
+		orphans, err := findOrphanSpoolFiles(spoolRoot, spoolDir, referenced)
 		if err != nil {
 			return nil, err
 		}
@@ -97,10 +140,10 @@ func verifyLine(
 	trimmed []byte,
 	lineNum int,
 	opts VerifyOptions,
+	spoolRoot *os.Root,
 	report *VerifyReport,
 	referenced map[string]struct{},
-	expectedSeq *uint64,
-	expectedPrev *string,
+	chainState *chainVerifyState,
 ) {
 	var fields map[string]any
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
@@ -110,6 +153,19 @@ func verifyLine(
 			Line:     lineNum,
 			Category: "json_parse_error",
 			Message:  fmt.Sprintf("invalid JSON object: %v", err),
+		})
+		return
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		msg := "unexpected trailing JSON value"
+		if err != nil {
+			msg = fmt.Sprintf("trailing data after JSON object: %v", err)
+		}
+		report.Issues = append(report.Issues, VerifyIssue{
+			Line:     lineNum,
+			Category: "json_parse_error",
+			Message:  msg,
 		})
 		return
 	}
@@ -125,7 +181,7 @@ func verifyLine(
 	}
 
 	if opts.VerifyChain {
-		verifyChainEntry(fields, lineNum, reqID, opts.ChainHMACKey, report, expectedSeq, expectedPrev)
+		verifyChainEntry(fields, lineNum, reqID, opts, report, chainState)
 	}
 
 	if eventType != "llm_request" {
@@ -162,21 +218,35 @@ func verifyLine(
 	}
 	referenced[cleanRel] = struct{}{}
 
-	if strings.TrimSpace(opts.SpoolDir) == "" {
+	if spoolRoot == nil {
 		return
 	}
-	verifyPayloadFile(opts.SpoolDir, cleanRel, payloadSHA, reqID, lineNum, report)
+	verifyPayloadFile(spoolRoot, cleanRel, payloadSHA, reqID, lineNum, report)
 }
 
 func verifyChainEntry(
 	fields map[string]any,
 	lineNum int,
 	reqID string,
-	hmacKey []byte,
+	opts VerifyOptions,
 	report *VerifyReport,
-	expectedSeq *uint64,
-	expectedPrev *string,
+	state *chainVerifyState,
 ) {
+	var sessionID string
+	if rawSess, exists := fields["chain_session_id"]; exists && rawSess != nil {
+		s, ok := rawSess.(string)
+		if !ok {
+			report.Issues = append(report.Issues, VerifyIssue{
+				Line:      lineNum,
+				RequestID: reqID,
+				Category:  "chain_invalid_session",
+				Message:   "chain_session_id must be a string",
+			})
+			return
+		}
+		sessionID = s
+	}
+
 	seqNum, hasSeq := parseUint64Field(fields["chain_seq"])
 	prevHash, hasPrev := fields["chain_prev_hash"].(string)
 	gotHash, hasHash := fields["chain_hash"].(string)
@@ -190,24 +260,71 @@ func verifyChainEntry(
 		return
 	}
 
-	if seqNum != *expectedSeq {
+	sessionOK := true
+	if !state.started {
+		state.started = true
+		state.currentSess = sessionID
+		if sessionID != "" {
+			state.seenSessions[sessionID] = struct{}{}
+		}
+		report.ChainSessions = 1
+	} else if sessionID != state.currentSess {
+		_, reused := state.seenSessions[sessionID]
+		isRestartBoundary := sessionID != "" && !reused && seqNum == 1 && subtle.ConstantTimeCompare([]byte(prevHash), []byte(GenesisChainHash)) == 1
+		if opts.AllowSessionRestart && isRestartBoundary {
+			state.currentSess = sessionID
+			state.seenSessions[sessionID] = struct{}{}
+			state.expectedSeq = 1
+			state.expectedPrev = GenesisChainHash
+			report.ChainSessions++
+		} else {
+			sessionOK = false
+			if reused && sessionID != "" {
+				report.Issues = append(report.Issues, VerifyIssue{
+					Line:      lineNum,
+					RequestID: reqID,
+					Category:  "chain_session_reused",
+					Message:   fmt.Sprintf("chain_session_id %q was already seen in an earlier segment", sessionID),
+				})
+			} else {
+				msg := fmt.Sprintf("expected chain_session_id=%q, got %q", state.currentSess, sessionID)
+				if !opts.AllowSessionRestart && isRestartBoundary {
+					msg += " (process restart boundary; pass --allow-chain-restart for multi-process logs)"
+				}
+				report.Issues = append(report.Issues, VerifyIssue{
+					Line:      lineNum,
+					RequestID: reqID,
+					Category:  "chain_session_mismatch",
+					Message:   msg,
+				})
+			}
+			state.currentSess = sessionID
+			if sessionID != "" {
+				state.seenSessions[sessionID] = struct{}{}
+			}
+		}
+	}
+
+	seqOK := seqNum == state.expectedSeq
+	if !seqOK {
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
 			RequestID: reqID,
 			Category:  "chain_sequence_mismatch",
-			Message:   fmt.Sprintf("expected chain_seq=%d, got %d", *expectedSeq, seqNum),
+			Message:   fmt.Sprintf("expected chain_seq=%d, got %d", state.expectedSeq, seqNum),
 		})
 	}
-	if subtle.ConstantTimeCompare([]byte(prevHash), []byte(*expectedPrev)) != 1 {
+	prevOK := subtle.ConstantTimeCompare([]byte(prevHash), []byte(state.expectedPrev)) == 1
+	if !prevOK {
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
 			RequestID: reqID,
 			Category:  "chain_prev_hash_mismatch",
-			Message:   fmt.Sprintf("expected chain_prev_hash=%s, got %s", *expectedPrev, prevHash),
+			Message:   fmt.Sprintf("expected chain_prev_hash=%s, got %s", state.expectedPrev, prevHash),
 		})
 	}
 
-	wantHash, err := ComputeChainHash(fields, hmacKey)
+	wantHash, err := ComputeChainHash(fields, opts.ChainHMACKey)
 	if err != nil {
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
@@ -224,50 +341,89 @@ func verifyChainEntry(
 			Category:  "chain_hash_mismatch",
 			Message:   "computed chain_hash does not match logged value (tampered entry or wrong HMAC key)",
 		})
-	} else if seqNum == *expectedSeq && subtle.ConstantTimeCompare([]byte(prevHash), []byte(*expectedPrev)) == 1 {
+	} else if sessionOK && seqOK && prevOK {
 		report.VerifiedChainEntries++
 	}
 
-	*expectedSeq = seqNum + 1
-	*expectedPrev = gotHash
+	state.expectedSeq = seqNum + 1
+	state.expectedPrev = gotHash
 }
 
-func verifyPayloadFile(spoolDir, cleanRel, expectedSHA, expectedReqID string, lineNum int, report *VerifyReport) {
-	baseAbs, err := filepath.Abs(spoolDir)
+func verifyPayloadFile(spoolRoot *os.Root, cleanRel, expectedSHA, expectedReqID string, lineNum int, report *VerifyReport) {
+	info, err := spoolRoot.Lstat(cleanRel)
 	if err != nil {
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
 			RequestID: expectedReqID,
 			File:      cleanRel,
-			Category:  "spool_error",
+			Category:  classifyPayloadOpenError(err),
 			Message:   err.Error(),
 		})
 		return
 	}
-	fullPath := filepath.Join(baseAbs, filepath.FromSlash(cleanRel))
-	if !strings.HasPrefix(fullPath, baseAbs+string(filepath.Separator)) {
+	if info.Mode()&os.ModeSymlink != 0 {
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
 			RequestID: expectedReqID,
 			File:      cleanRel,
 			Category:  "invalid_payload_path",
-			Message:   "resolved path escapes spool directory",
+			Message:   "payload path must not be a symbolic link",
 		})
 		return
 	}
-
-	//nolint:gosec // G304: cleanRel is validated as relative and fullPath is verified under baseAbs
-	raw, err := os.ReadFile(fullPath)
-	if err != nil {
-		cat := "payload_read_error"
-		if errors.Is(err, os.ErrNotExist) {
-			cat = "payload_missing"
-		}
+	if !info.Mode().IsRegular() {
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
 			RequestID: expectedReqID,
 			File:      cleanRel,
-			Category:  cat,
+			Category:  "invalid_payload_path",
+			Message:   "payload path is not a regular file",
+		})
+		return
+	}
+
+	f, err := spoolRoot.Open(cleanRel)
+	if err != nil {
+		report.Issues = append(report.Issues, VerifyIssue{
+			Line:      lineNum,
+			RequestID: expectedReqID,
+			File:      cleanRel,
+			Category:  classifyPayloadOpenError(err),
+			Message:   err.Error(),
+		})
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	fInfo, err := f.Stat()
+	if err != nil {
+		report.Issues = append(report.Issues, VerifyIssue{
+			Line:      lineNum,
+			RequestID: expectedReqID,
+			File:      cleanRel,
+			Category:  "payload_read_error",
+			Message:   err.Error(),
+		})
+		return
+	}
+	if !fInfo.Mode().IsRegular() {
+		report.Issues = append(report.Issues, VerifyIssue{
+			Line:      lineNum,
+			RequestID: expectedReqID,
+			File:      cleanRel,
+			Category:  "invalid_payload_path",
+			Message:   "payload file is not a regular file",
+		})
+		return
+	}
+
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		report.Issues = append(report.Issues, VerifyIssue{
+			Line:      lineNum,
+			RequestID: expectedReqID,
+			File:      cleanRel,
+			Category:  "payload_read_error",
 			Message:   err.Error(),
 		})
 		return
@@ -300,16 +456,70 @@ func verifyPayloadFile(spoolDir, cleanRel, expectedSHA, expectedReqID string, li
 	defer func() { _ = gz.Close() }()
 
 	var pr PayloadRecord
-	if err := json.NewDecoder(gz).Decode(&pr); err != nil {
+	dec := json.NewDecoder(gz)
+	if err := dec.Decode(&pr); err != nil {
+		cat := "payload_corrupt_json"
+		if isGzipStreamError(err) {
+			cat = "payload_corrupt_gzip"
+		}
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
 			RequestID: expectedReqID,
 			File:      cleanRel,
-			Category:  "payload_corrupt_json",
+			Category:  cat,
 			Message:   err.Error(),
 		})
 		return
 	}
+
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		cat := "payload_corrupt_json"
+		msg := "unexpected trailing JSON value in payload"
+		if err != nil {
+			if isGzipStreamError(err) {
+				cat = "payload_corrupt_gzip"
+				msg = err.Error()
+			} else {
+				msg = fmt.Sprintf("trailing data after payload JSON: %v", err)
+			}
+		}
+		report.Issues = append(report.Issues, VerifyIssue{
+			Line:      lineNum,
+			RequestID: expectedReqID,
+			File:      cleanRel,
+			Category:  cat,
+			Message:   msg,
+		})
+		return
+	}
+
+	var extra [1]byte
+	if n, err := gz.Read(extra[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		msg := "unexpected trailing data in gzip payload stream"
+		if err != nil && !errors.Is(err, io.EOF) {
+			msg = err.Error()
+		}
+		report.Issues = append(report.Issues, VerifyIssue{
+			Line:      lineNum,
+			RequestID: expectedReqID,
+			File:      cleanRel,
+			Category:  "payload_corrupt_gzip",
+			Message:   msg,
+		})
+		return
+	}
+	if err := gz.Close(); err != nil {
+		report.Issues = append(report.Issues, VerifyIssue{
+			Line:      lineNum,
+			RequestID: expectedReqID,
+			File:      cleanRel,
+			Category:  "payload_corrupt_gzip",
+			Message:   err.Error(),
+		})
+		return
+	}
+
 	if expectedReqID != "" && pr.RequestID != expectedReqID {
 		report.Issues = append(report.Issues, VerifyIssue{
 			Line:      lineNum,
@@ -324,20 +534,30 @@ func verifyPayloadFile(spoolDir, cleanRel, expectedSHA, expectedReqID string, li
 	report.VerifiedPayloads++
 }
 
-func findOrphanSpoolFiles(spoolDir string, referenced map[string]struct{}) ([]string, error) {
+func classifyPayloadOpenError(err error) string {
+	if errors.Is(err, os.ErrNotExist) {
+		return "payload_missing"
+	}
+	if errors.Is(err, fs.ErrInvalid) || strings.Contains(err.Error(), "escapes from parent") {
+		return "invalid_payload_path"
+	}
+	return "payload_read_error"
+}
+
+func isGzipStreamError(err error) bool {
+	return errors.Is(err, gzip.ErrChecksum) || errors.Is(err, gzip.ErrHeader) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func findOrphanSpoolFiles(spoolRoot *os.Root, spoolDir string, referenced map[string]struct{}) ([]string, error) {
 	var orphans []string
-	err := filepath.WalkDir(spoolDir, func(path string, d fs.DirEntry, walkErr error) error {
+	err := fs.WalkDir(spoolRoot.FS(), ".", func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if d.IsDir() || !strings.HasSuffix(d.Name(), ".json.gz") {
 			return nil
 		}
-		rel, err := filepath.Rel(spoolDir, path)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
+		relSlash := filepath.ToSlash(path)
 		if _, ok := referenced[relSlash]; !ok {
 			orphans = append(orphans, relSlash)
 		}

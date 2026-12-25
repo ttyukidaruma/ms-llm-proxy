@@ -163,7 +163,7 @@
 | V16.2 / V16.4（構造化ログ・ログ改ざん検知・機微情報除外） | L2 | JSON 構造化ログ（CRLF インジェクション耐性）、トークン非出力、層 2 ファイル SHA-256 突合、Fail-Closed | **充足** | `audit.go` で実装済み |
 | V16.3（セキュリティイベント網羅） | L2 | 認証成功/失敗、認可拒否、CSRF 拒否、OIDC ログイン失敗、セッション失効、設定変更の全記録 | **充足（改修済み）** | Data Plane 拒否・Control Plane 正常系に加え、`oidc_login_failed`, `csrf_rejected`, `session_expired`, `pat_revoke_denied`, `auth_rate_limited`, `unsupported_media_type`, `guardrail_blocked`, `deployment_cooldown`, `deployment_recovered` を記録（ガードレール発動時はルール名のみ記録し秘密値非出力） |
 | V16.5（安全なエラーハンドリング・Panic 保護） | L1/L2 | 内部詳細やスタックトレースをクライアントに露出せず、汎用エラーを返却 | **充足（改修済み）** | `SecurityMiddleware` で panic を安全に捕捉し、`http_panic` Control Plane ログ記録＋汎用 `500` JSON を返却（`http.ErrAbortHandler` は透過） |
-| V16.4（ログの暗号学的完全性チェーン・耐改ざん転送） | L3 | 層 1 ログエントリ間の HMAC/ハッシュチェーン、プロキシから WORM/SIEM への直接 mTLS 転送 | **一部充足** | 任意の層 1 SHA-256 / HMAC-SHA256 ハッシュチェーン（`audit.enable_hash_chain` / `chain_hmac_key_env`）および層 1/層 2 突合検証 CLI（`foundry-proxy audit-verify`）を実装済み。WORM/SIEM への直接 mTLS 転送は将来課題 |
+| V16.4（ログの暗号学的完全性チェーン・耐改ざん転送） | L3 | 層 1 ログエントリ間の HMAC/ハッシュチェーン、プロキシから WORM/SIEM への直接 mTLS 転送 | **一部充足** | 任意の層 1 SHA-256 / HMAC-SHA256 ハッシュチェーン（`audit.enable_hash_chain` / `chain_hmac_key_env`、変更にはプロセス再起動が必要）および層 1/層 2 突合検証 CLI（`foundry-proxy audit-verify`）を実装済み。ハッシュチェーンはプロセス起動単位（`chain_session_id` 付き）で独立生成され、デフォルトでは単一プロセス分の連続チェーンを厳格検証する（再起動をまたぐ結合ログや共有スプールに対する `--check-orphans` 検証では、対象スプールに対応する全ログ範囲を指定し `--allow-chain-restart` を併用可能。セッション境界の末尾切り捨て検知には各プロセス最終ハッシュの外部保全が必要）。WORM/SIEM への直接 mTLS 転送は将来課題 |
 
 ### V17: WebRTC
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |

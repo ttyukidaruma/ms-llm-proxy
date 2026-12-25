@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -171,5 +172,167 @@ func TestAuditVerifyCLI(t *testing.T) {
 	errBuf.Reset()
 	if err := run([]string{"audit-verify", "--log", logPath, "--spool-dir", spoolDir, "--verify-chain"}, &out, &errBuf); err == nil {
 		t.Fatalf("expected audit-verify to fail on tampered log, out=%s", out.String())
+	}
+}
+
+func TestReloadAllRejectsAuditConfigChanges(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+
+	initial := `{
+		"foundry": {
+			"default_endpoint": "https://example.openai.azure.com",
+			"auth": {"mode": "api_key", "api_key_env": "FOUNDRY_API_KEY"},
+			"model_mappings": {"gpt-5": {"deployment": "d1"}}
+		},
+		"audit": {"enable_payload_capture": false, "enable_hash_chain": false}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg1, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("initial Load: %v", err)
+	}
+	holder := config.NewHolder(cfg1)
+
+	var logBuf bytes.Buffer
+	al, err := audit.New(cfg1.Audit, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = al.Shutdown(context.Background()) }()
+
+	// Attempt to enable hash chain and change deployment via SIGHUP: must reject and keep old config.
+	updated := `{
+		"foundry": {
+			"default_endpoint": "https://example.openai.azure.com",
+			"auth": {"mode": "api_key", "api_key_env": "FOUNDRY_API_KEY"},
+			"model_mappings": {"gpt-5": {"deployment": "d2"}}
+		},
+		"audit": {"enable_payload_capture": false, "enable_hash_chain": true}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloadAll(cfgPath, holder, nil, al)
+
+	if r, ok := holder.Get().ResolveModel("gpt-5"); !ok || r.Deployment != "d1" {
+		t.Fatalf("expected old config to remain active when audit settings change on reload, got %+v", r)
+	}
+	if holder.Get().Audit.EnableHashChain {
+		t.Fatal("expected holder Audit.EnableHashChain to remain false")
+	}
+	if !strings.Contains(logBuf.String(), `"result":"failed"`) || !strings.Contains(logBuf.String(), "require a process restart") {
+		t.Fatalf("expected failed config_reload mentioning restart requirement, got:\n%s", logBuf.String())
+	}
+}
+
+type failingWriter struct {
+	failAfter int
+	writes    int
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes > w.failAfter {
+		return 0, errors.New("simulated write failure")
+	}
+	return len(p), nil
+}
+
+func TestAuditVerifyCLIOutputErrorsAndPrerequisites(t *testing.T) {
+	dir := t.TempDir()
+	spoolDir := filepath.Join(dir, "spool")
+	logPath := filepath.Join(dir, "layer1.jsonl")
+	emptyLogPath := filepath.Join(dir, "empty.jsonl")
+	if err := os.WriteFile(emptyLogPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	al, err := audit.New(config.AuditConfig{
+		EnablePayloadCapture: true,
+		PayloadSpoolDir:      spoolDir,
+		FailureMode:          config.FailureModeStrictFailClosed,
+		EnableHashChain:      true,
+	}, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	al.LogControl(slog.LevelInfo, "server_start", "system", "", "success", "test")
+	if err := al.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, logBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	// 1. --check-orphans without --spool-dir must fail.
+	if err := run([]string{"audit-verify", "--log", logPath, "--check-orphans"}, &out, &errBuf); err == nil {
+		t.Fatal("expected error when --check-orphans is used without --spool-dir")
+	}
+	// 2. --verify-chain on empty log must fail.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"audit-verify", "--log", emptyLogPath, "--verify-chain"}, &out, &errBuf); err == nil {
+		t.Fatal("expected error when --verify-chain is used on empty log")
+	}
+	// 3. Report write error in JSON mode must propagate on a clean log.
+	if err := run([]string{"audit-verify", "--log", logPath, "--verify-chain", "--json"}, &failingWriter{failAfter: 0}, &errBuf); err == nil {
+		t.Fatal("expected error when writing JSON report fails")
+	}
+	// 4. Report write error in text summary mode must propagate on a clean log.
+	if err := run([]string{"audit-verify", "--log", logPath, "--verify-chain"}, &failingWriter{failAfter: 0}, &errBuf); err == nil {
+		t.Fatal("expected error when writing text summary fails")
+	}
+	// 5. Report write error when writing orphan line must propagate.
+	orphanPath := filepath.Join(spoolDir, "2026", "12", "20", "req_ORPHAN.json.gz")
+	if err := os.MkdirAll(filepath.Dir(orphanPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"audit-verify", "--log", logPath, "--spool-dir", spoolDir, "--check-orphans"}, &failingWriter{failAfter: 1}, &errBuf); err == nil || !strings.Contains(err.Error(), "write verification orphan") {
+		t.Fatalf("expected orphan write error propagation, got: %v", err)
+	}
+
+	// 6. --allow-chain-restart requires --verify-chain, and verifies multi-process logs when enabled.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"audit-verify", "--log", logPath, "--allow-chain-restart"}, &out, &errBuf); err == nil {
+		t.Fatal("expected error when --allow-chain-restart is used without --verify-chain")
+	}
+
+	var run2Buf bytes.Buffer
+	al2, err := audit.New(config.AuditConfig{
+		EnablePayloadCapture: false,
+		EnableHashChain:      true,
+	}, slog.New(slog.NewJSONHandler(&run2Buf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	al2.LogControl(slog.LevelInfo, "server_start", "system", "", "success", "run2")
+	if err := al2.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	multiPath := filepath.Join(dir, "multi.jsonl")
+	if err := os.WriteFile(multiPath, append(logBuf.Bytes(), run2Buf.Bytes()...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"audit-verify", "--log", multiPath, "--verify-chain"}, &out, &errBuf); err == nil {
+		t.Fatal("expected single-process verification to fail on multi-process log")
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"audit-verify", "--log", multiPath, "--verify-chain", "--allow-chain-restart", "--json"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected --allow-chain-restart to verify multi-process log, err=%v out=%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), `"chain_sessions": 2`) {
+		t.Fatalf("expected chain_sessions=2 in JSON output, got:\n%s", out.String())
 	}
 }

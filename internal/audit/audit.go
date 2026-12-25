@@ -178,10 +178,11 @@ type Logger struct {
 	consecutiveErrors int
 	droppedCount      atomic.Int64
 
-	chainMu       sync.Mutex
-	chainSeq      uint64
-	chainPrevHash string
-	chainHMACKey  []byte
+	chainMu        sync.Mutex
+	chainSessionID string
+	chainSeq       uint64
+	chainPrevHash  string
+	chainHMACKey   []byte
 
 	// Injectable for deterministic testing of disk-full conditions.
 	freeBytesFn func(dir string) (uint64, error)
@@ -196,15 +197,23 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 		logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	}
 	var hmacKey []byte
-	if cfg.EnableHashChain && strings.TrimSpace(cfg.ChainHMACKeyEnv) != "" {
-		secret, err := config.LoadSecret(cfg.ChainHMACKeyEnv)
-		if err != nil {
-			return nil, fmt.Errorf("load audit chain HMAC key (%s): %w", cfg.ChainHMACKeyEnv, err)
+	var chainSessionID string
+	if cfg.EnableHashChain {
+		var sb [16]byte
+		if _, err := rand.Read(sb[:]); err != nil {
+			return nil, fmt.Errorf("generate audit chain session ID: %w", err)
 		}
-		if len(secret) < 16 {
-			return nil, fmt.Errorf("audit chain HMAC key (%s) must be at least 16 bytes", cfg.ChainHMACKeyEnv)
+		chainSessionID = hex.EncodeToString(sb[:])
+		if strings.TrimSpace(cfg.ChainHMACKeyEnv) != "" {
+			secret, err := config.LoadSecret(cfg.ChainHMACKeyEnv)
+			if err != nil {
+				return nil, fmt.Errorf("load audit chain HMAC key (%s): %w", cfg.ChainHMACKeyEnv, err)
+			}
+			if len(secret) < 16 {
+				return nil, fmt.Errorf("audit chain HMAC key (%s) must be at least 16 bytes", cfg.ChainHMACKeyEnv)
+			}
+			hmacKey = []byte(secret)
 		}
-		hmacKey = []byte(secret)
 	}
 	if cfg.EnablePayloadCapture {
 		if err := os.MkdirAll(cfg.PayloadSpoolDir, 0o700); err != nil {
@@ -226,13 +235,14 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 	}
 
 	l := &Logger{
-		cfg:           cfg,
-		slog:          logger,
-		queue:         make(chan job, qSize),
-		shutdownCh:    make(chan struct{}),
-		chainPrevHash: GenesisChainHash,
-		chainHMACKey:  hmacKey,
-		freeBytesFn:   defaultFreeBytes,
+		cfg:            cfg,
+		slog:           logger,
+		queue:          make(chan job, qSize),
+		shutdownCh:     make(chan struct{}),
+		chainSessionID: chainSessionID,
+		chainPrevHash:  GenesisChainHash,
+		chainHMACKey:   hmacKey,
+		freeBytesFn:    defaultFreeBytes,
 	}
 
 	if cfg.EnablePayloadCapture && cfg.FailureMode != config.FailureModeStrictFailClosed {
@@ -243,6 +253,11 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 	}
 
 	return l, nil
+}
+
+// Config returns the startup AuditConfig used by this Logger.
+func (l *Logger) Config() config.AuditConfig {
+	return l.cfg
 }
 
 // SetFreeBytesFunc overrides free-space detection (intended for tests).
@@ -621,10 +636,12 @@ func (l *Logger) emitRecord(level slog.Level, msg string, attrs []slog.Attr) {
 	l.chainSeq++
 	seq := l.chainSeq
 	prev := l.chainPrevHash
+	sessionID := l.chainSessionID
 
-	fields := make(map[string]any, len(attrs)+4)
+	fields := make(map[string]any, len(attrs)+5)
 	fields["level"] = level.String()
 	fields["msg"] = msg
+	fields["chain_session_id"] = sessionID
 	fields["chain_seq"] = seq
 	fields["chain_prev_hash"] = prev
 	for _, a := range attrs {
@@ -635,6 +652,7 @@ func (l *Logger) emitRecord(level slog.Level, msg string, attrs []slog.Attr) {
 	if err == nil {
 		l.chainPrevHash = hashHex
 		attrs = append(attrs,
+			slog.String("chain_session_id", sessionID),
 			slog.Uint64("chain_seq", seq),
 			slog.String("chain_prev_hash", prev),
 			slog.String("chain_hash", hashHex),

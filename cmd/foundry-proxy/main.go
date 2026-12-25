@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -65,24 +66,35 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  foundry-proxy serve --config <config.json>")
 	fmt.Fprintln(w, "  foundry-proxy validate --config <config.json>")
 	fmt.Fprintln(w, "  foundry-proxy keygen --user <user_id> --days <valid_days>")
-	fmt.Fprintln(w, "  foundry-proxy audit-verify --log <layer1.jsonl|-> [--spool-dir <dir>] [--check-orphans] [--verify-chain] [--chain-hmac-key-env <ENV>] [--json]")
+	fmt.Fprintln(w, "  foundry-proxy audit-verify --log <layer1.jsonl|-> [--spool-dir <dir>] [--check-orphans] [--verify-chain] [--allow-chain-restart] [--chain-hmac-key-env <ENV>] [--json]")
 }
 
 func runAuditVerify(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("audit-verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	logPath := fs.String("log", "-", "Path to Layer 1 JSONL audit log file (or '-' for stdin)")
+	logPath := fs.String("log", "-", "Path to Layer 1 JSONL audit log file (or '-' for stdin; single process run by default unless --allow-chain-restart is set)")
 	spoolDir := fs.String("spool-dir", "", "Path to Layer 2 payload spool directory for SHA-256 and gzip verification")
-	checkOrphans := fs.Bool("check-orphans", false, "Report .json.gz spool files not referenced by Layer 1 log")
-	verifyChain := fs.Bool("verify-chain", false, "Verify Layer 1 cryptographic hash/HMAC chain continuity")
-	chainKeyEnv := fs.String("chain-hmac-key-env", "", "Secret env/credential name for HMAC-SHA256 Layer 1 chain verification")
+	checkOrphans := fs.Bool("check-orphans", false, "Report .json.gz spool files not referenced by the supplied Layer 1 log (requires --spool-dir; provide complete log scope for shared spools)")
+	verifyChain := fs.Bool("verify-chain", false, "Verify Layer 1 cryptographic hash/HMAC chain continuity (fails on empty logs)")
+	allowChainRestart := fs.Bool("allow-chain-restart", false, "Allow verified chain session restarts across process boundaries when --verify-chain is enabled")
+	chainKeyEnv := fs.String("chain-hmac-key-env", "", "Secret env/credential name for HMAC-SHA256 Layer 1 chain verification (requires --verify-chain)")
 	jsonOut := fs.Bool("json", false, "Output verification report as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	if *checkOrphans && strings.TrimSpace(*spoolDir) == "" {
+		return errors.New("--spool-dir is required when --check-orphans is set")
+	}
+	if !*verifyChain && strings.TrimSpace(*chainKeyEnv) != "" {
+		return errors.New("--verify-chain is required when --chain-hmac-key-env is set")
+	}
+	if !*verifyChain && *allowChainRestart {
+		return errors.New("--verify-chain is required when --allow-chain-restart is set")
+	}
+
 	var hmacKey []byte
-	if *chainKeyEnv != "" {
+	if strings.TrimSpace(*chainKeyEnv) != "" {
 		secret, err := config.LoadSecret(*chainKeyEnv)
 		if err != nil {
 			return fmt.Errorf("load chain HMAC key (%s): %w", *chainKeyEnv, err)
@@ -103,10 +115,11 @@ func runAuditVerify(args []string, stdout, stderr io.Writer) error {
 	}
 
 	report, err := audit.Verify(reader, audit.VerifyOptions{
-		SpoolDir:     *spoolDir,
-		CheckOrphans: *checkOrphans,
-		VerifyChain:  *verifyChain,
-		ChainHMACKey: hmacKey,
+		SpoolDir:            *spoolDir,
+		CheckOrphans:        *checkOrphans,
+		VerifyChain:         *verifyChain,
+		AllowSessionRestart: *allowChainRestart,
+		ChainHMACKey:        hmacKey,
 	})
 	if err != nil {
 		return err
@@ -115,23 +128,32 @@ func runAuditVerify(args []string, stdout, stderr io.Writer) error {
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(report)
+		if err := enc.Encode(report); err != nil {
+			return fmt.Errorf("write JSON verification report: %w", err)
+		}
 	} else {
-		fmt.Fprintf(stdout, "audit-verify: lines=%d data_plane=%d control=%d verified_payloads=%d verified_chain=%d issues=%d orphans=%d\n",
+		if _, err := fmt.Fprintf(stdout, "audit-verify: lines=%d data_plane=%d control=%d verified_payloads=%d verified_chain=%d sessions=%d issues=%d orphans=%d\n",
 			report.TotalLines,
 			report.DataPlaneEvents,
 			report.ControlEvents,
 			report.VerifiedPayloads,
 			report.VerifiedChainEntries,
+			report.ChainSessions,
 			len(report.Issues),
 			len(report.OrphanFiles),
-		)
+		); err != nil {
+			return fmt.Errorf("write verification summary: %w", err)
+		}
 		for _, iss := range report.Issues {
-			fmt.Fprintf(stdout, "  [ISSUE] line=%d category=%s req=%s file=%s: %s\n",
-				iss.Line, iss.Category, iss.RequestID, iss.File, iss.Message)
+			if _, err := fmt.Fprintf(stdout, "  [ISSUE] line=%d category=%s req=%s file=%s: %s\n",
+				iss.Line, iss.Category, iss.RequestID, iss.File, iss.Message); err != nil {
+				return fmt.Errorf("write verification issue: %w", err)
+			}
 		}
 		for _, orph := range report.OrphanFiles {
-			fmt.Fprintf(stdout, "  [ORPHAN] %s\n", orph)
+			if _, err := fmt.Fprintf(stdout, "  [ORPHAN] %s\n", orph); err != nil {
+				return fmt.Errorf("write verification orphan: %w", err)
+			}
 		}
 	}
 
@@ -425,6 +447,9 @@ func reloadAll(configPath string, holder *config.Holder, certReloader *tlsutil.C
 	newCfg, err := config.Load(configPath)
 	if err != nil {
 		auditLogger.LogControl(slog.LevelError, "config_reload", "system", "", "failed", err.Error())
+	} else if newCfg.Audit != auditLogger.Config() {
+		auditLogger.LogControl(slog.LevelError, "config_reload", "system", "", "failed",
+			"audit configuration changes (including hash chain settings) require a process restart")
 	} else {
 		holder.Store(newCfg)
 		auditLogger.LogControl(slog.LevelInfo, "config_reload", "system", "", "success", fmt.Sprintf("users=%d models=%d", len(newCfg.Users), len(newCfg.Foundry.ModelMappings)))
