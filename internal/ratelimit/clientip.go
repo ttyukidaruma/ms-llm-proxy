@@ -18,29 +18,11 @@ func ParseTrustedProxies(entries []string) ([]netip.Prefix, error) {
 	}
 	out := make([]netip.Prefix, 0, len(entries))
 	for _, raw := range entries {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			return nil, fmt.Errorf("trusted proxy entry must not be empty")
-		}
-		if strings.Contains(s, "/") {
-			pfx, err := netip.ParsePrefix(s)
-			if err != nil {
-				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", raw, err)
-			}
-			addr := pfx.Addr().Unmap()
-			bits := pfx.Bits()
-			if pfx.Addr().Is4In6() && bits >= 96 {
-				bits -= 96
-			}
-			out = append(out, netip.PrefixFrom(addr, bits).Masked())
-			continue
-		}
-		addr, err := netip.ParseAddr(s)
+		pfx, err := config.ParseTrustedProxyPrefix(raw)
 		if err != nil {
-			return nil, fmt.Errorf("invalid trusted proxy IP %q: %w", raw, err)
+			return nil, fmt.Errorf("trusted proxy entry %q: %w", raw, err)
 		}
-		addr = addr.Unmap()
-		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+		out = append(out, pfx)
 	}
 	return out, nil
 }
@@ -84,13 +66,10 @@ func ResolveClientAddr(r *http.Request, trusted []netip.Prefix) string {
 	for i := len(hops) - 1; i >= 0; i-- {
 		hopIP, err := netip.ParseAddr(hops[i])
 		if err != nil {
-			// Stop walking on malformed hop to prevent header injection spoofing.
-			if hasValidTrusted {
-				return lastValidTrusted.String()
-			}
+			// Fall back to direct peer on malformed hop to prevent header injection spoofing.
 			return r.RemoteAddr
 		}
-		hopIP = hopIP.Unmap()
+		hopIP = hopIP.WithZone("").Unmap()
 		if !isTrustedIP(hopIP, trusted) {
 			return hopIP.String()
 		}
@@ -116,7 +95,7 @@ func parseAddrFromRemote(remoteAddr string) (netip.Addr, bool) {
 	if err != nil {
 		return netip.Addr{}, false
 	}
-	return addr.Unmap(), true
+	return addr.WithZone("").Unmap(), true
 }
 
 func isTrustedIP(addr netip.Addr, trusted []netip.Prefix) bool {

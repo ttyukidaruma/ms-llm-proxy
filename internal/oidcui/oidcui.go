@@ -269,7 +269,7 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	c, err := r.Cookie(h.loginCookieName)
 	if err != nil {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "missing_login_state", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "missing_login_state", "remote="+clientAddr)
 		http.Error(w, "missing login state", http.StatusBadRequest)
 		return
 	}
@@ -280,28 +280,28 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	var st loginState
 	now := h.nowFn().UTC()
 	if err := openJSON(h.loginAEAD, c.Value, &st); err != nil || now.After(st.ExpiresAt) {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "invalid_or_expired_state", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "invalid_or_expired_state", "remote="+clientAddr)
 		http.Error(w, "invalid or expired login state", http.StatusBadRequest)
 		return
 	}
 
 	gotState := r.URL.Query().Get("state")
 	if subtle.ConstantTimeCompare([]byte(gotState), []byte(st.State)) != 1 {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "state_mismatch", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "state_mismatch", "remote="+clientAddr)
 		http.Error(w, "state mismatch", http.StatusBadRequest)
 		return
 	}
 
 	// Enforce server-side single-use of OIDC state to prevent cookie replay (ASVS v5.0 V10.1).
 	if !h.consumePendingState(st.State, now) {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "state_replayed_or_unknown", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "state_replayed_or_unknown", "remote="+clientAddr)
 		http.Error(w, "invalid or already used login state", http.StatusBadRequest)
 		return
 	}
 
 	code := r.URL.Query().Get("code")
 	if code == "" {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "missing_code", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "missing_code", "remote="+clientAddr)
 		http.Error(w, "missing authorization code", http.StatusBadRequest)
 		return
 	}
@@ -312,26 +312,26 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, err := h.oauth2Cfg.Exchange(ctx, code, oauth2.VerifierOption(st.Verifier))
 	if err != nil {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "token_exchange_failed", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "token_exchange_failed", "remote="+clientAddr)
 		http.Error(w, "token exchange failed", http.StatusUnauthorized)
 		return
 	}
 
 	rawIDToken, ok := tok.Extra("id_token").(string)
 	if !ok || rawIDToken == "" {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "missing_id_token", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "missing_id_token", "remote="+clientAddr)
 		http.Error(w, "missing id_token", http.StatusUnauthorized)
 		return
 	}
 
 	idToken, err := h.verifier.Verify(ctx, rawIDToken)
 	if err != nil {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "invalid_id_token", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "invalid_id_token", "remote="+clientAddr)
 		http.Error(w, "invalid id_token", http.StatusUnauthorized)
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(st.Nonce)) != 1 {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "nonce_mismatch", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "nonce_mismatch", "remote="+clientAddr)
 		http.Error(w, "nonce mismatch", http.StatusUnauthorized)
 		return
 	}
@@ -342,7 +342,7 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 		Subject           string `json:"sub"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "claims_parse_failed", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "claims_parse_failed", "remote="+clientAddr)
 		http.Error(w, "failed to read id_token claims", http.StatusUnauthorized)
 		return
 	}
@@ -350,7 +350,7 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// ASVS v5.0 V10.5.2: Identify users strictly by immutable `sub` claim (never mutable email/preferred_username).
 	userID := strings.TrimSpace(firstNonEmpty(idToken.Subject, claims.Subject))
 	if userID == "" {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "missing_subject", "remote="+r.RemoteAddr)
+		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "missing_subject", "remote="+clientAddr)
 		http.Error(w, "unable to determine immutable user subject", http.StatusUnauthorized)
 		return
 	}

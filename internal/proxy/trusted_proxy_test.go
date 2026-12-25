@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -134,5 +135,124 @@ func TestTrustedProxiesIsolatesClientRateLimitsAndAuditIP(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), "203.0.113.99") || !strings.Contains(logBuf.String(), "198.51.100.50:55555") {
 		t.Fatalf("untrusted peer spoofed remote_addr in audit log:\n%s", logBuf.String())
+	}
+
+	// 5. Read-endpoint rejection (GET /v1/models/{model} forbidden) records resolved client IP.
+	logBuf.Reset()
+	reqForbidden := httptest.NewRequest(http.MethodGet, "/v1/models/other-model", nil)
+	reqForbidden.RemoteAddr = "10.10.1.5:40004"
+	reqForbidden.Header.Set("X-Forwarded-For", "203.0.113.30")
+	reqForbidden.Header.Set("Authorization", "Bearer "+token)
+	recForbidden := httptest.NewRecorder()
+	mux.ServeHTTP(recForbidden, reqForbidden)
+	if recForbidden.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unpermitted model, got %d", recForbidden.Code)
+	}
+	if !strings.Contains(logBuf.String(), `"remote_addr":"203.0.113.30"`) {
+		t.Fatalf("expected resolved remote_addr 203.0.113.30 on handleGetModel reject, got:\n%s", logBuf.String())
+	}
+}
+
+type reloadTriggerReader struct {
+	onRead func()
+	data   *strings.Reader
+	fired  bool
+}
+
+func (r *reloadTriggerReader) Read(p []byte) (int, error) {
+	if !r.fired {
+		r.fired = true
+		if r.onRead != nil {
+			r.onRead()
+		}
+	}
+	return r.data.Read(p)
+}
+
+func TestTrustedProxiesLogRejectReusesRequestSnapshotAcrossHotReload(t *testing.T) {
+	token, keyID, shaHex, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_TRUSTED_PROXY_RELOAD_KEY", "k")
+
+	makeCfg := func(trusted []string) *config.Config {
+		cfg := &config.Config{
+			Server: config.ServerConfig{
+				AuthFailureRPM: 10,
+				TrustedProxies: trusted,
+			},
+			Foundry: config.FoundryConfig{
+				DefaultEndpoint: "https://example.openai.azure.com",
+				DefaultAPIStyle: config.APIStyleOpenAIV1,
+				Auth:            config.FoundryAuthConfig{Mode: config.FoundryAuthModeAPIKey, APIKeyEnv: "TEST_TRUSTED_PROXY_RELOAD_KEY"},
+				ModelMappings:   map[string]config.ModelMapping{"gpt-5": {Deployment: "d1"}},
+			},
+			Audit: config.AuditConfig{EnablePayloadCapture: false},
+			Users: []config.UserConfig{
+				{
+					UserID:                "alice",
+					RPMLimit:              60,
+					MaxConcurrentRequests: 4,
+					AllowedModels:         []string{"gpt-5"},
+					Keys: []config.KeyConfig{
+						{
+							KeyID:        keyID,
+							APIKeySHA256: shaHex,
+							ExpiresAt:    time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+						},
+					},
+				},
+			},
+		}
+		cfg.ApplyDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate: %v", err)
+		}
+		return cfg
+	}
+
+	cfgNoTrust := makeCfg(nil)
+	cfgWithTrust := makeCfg([]string{"10.10.0.0/16"})
+
+	var logBuf bytes.Buffer
+	al, err := audit.New(cfgNoTrust.Audit, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer al.Shutdown(context.Background())
+
+	fa, err := foundry.NewAuthProvider(cfgNoTrust.Foundry.Auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := config.NewHolder(cfgNoTrust)
+	h, err := NewHandler(holder, auth.NewAuthenticator(holder, nil), ratelimit.New(), al, fa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	// Start request with no trusted proxies, then hot-reload trusted_proxies mid-request
+	// before logReject is invoked on invalid JSON. Audit must still record the direct peer
+	// resolved from the request's initial snapshot, not the post-reload XFF IP.
+	body := io.NopCloser(&reloadTriggerReader{
+		onRead: func() { holder.Store(cfgWithTrust) },
+		data:   strings.NewReader("{invalid-json"),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body)
+	req.RemoteAddr = "10.10.1.5:41000"
+	req.Header.Set("X-Forwarded-For", "203.0.113.77")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid JSON, got %d", rec.Code)
+	}
+	if !strings.Contains(logBuf.String(), `"remote_addr":"10.10.1.5:41000"`) || strings.Contains(logBuf.String(), "203.0.113.77") {
+		t.Fatalf("expected logReject to reuse initial snapshot remote_addr 10.10.1.5:41000 across hot reload, got:\n%s", logBuf.String())
 	}
 }

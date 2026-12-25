@@ -1023,21 +1023,52 @@ func isValidSHA256Hex(s string) bool {
 	return err == nil
 }
 
-func validateIPOrCIDR(raw string) error {
+// ParseTrustedProxyPrefix parses a single IP address or CIDR entry for server.trusted_proxies
+// into a canonical, valid netip.Prefix. IPv4-mapped IPv6 addresses and CIDRs (with prefix >= 96)
+// are unmapped to IPv4; IPv4-mapped IPv6 CIDRs with prefix length < 96 are rejected so validation
+// and runtime normalization never diverge or produce invalid prefixes.
+func ParseTrustedProxyPrefix(raw string) (netip.Prefix, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return errors.New("must not be empty")
+		return netip.Prefix{}, errors.New("must not be empty")
 	}
 	if strings.Contains(s, "/") {
-		if _, err := netip.ParsePrefix(s); err != nil {
-			return fmt.Errorf("invalid CIDR %q: %w", raw, err)
+		pfx, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q: %w", raw, err)
 		}
-		return nil
+		addr := pfx.Addr()
+		bits := pfx.Bits()
+		if addr.Is4In6() {
+			if bits < 96 {
+				return netip.Prefix{}, fmt.Errorf("invalid IPv4-mapped IPv6 CIDR %q: prefix length must be >= 96", raw)
+			}
+			addr = addr.Unmap()
+			bits -= 96
+		} else {
+			addr = addr.WithZone("")
+		}
+		norm := netip.PrefixFrom(addr, bits).Masked()
+		if !norm.IsValid() {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q", raw)
+		}
+		return norm, nil
 	}
-	if _, err := netip.ParseAddr(s); err != nil {
-		return fmt.Errorf("invalid IP %q: %w", raw, err)
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid IP %q: %w", raw, err)
 	}
-	return nil
+	addr = addr.WithZone("").Unmap()
+	norm := netip.PrefixFrom(addr, addr.BitLen())
+	if !norm.IsValid() {
+		return netip.Prefix{}, fmt.Errorf("invalid IP %q", raw)
+	}
+	return norm, nil
+}
+
+func validateIPOrCIDR(raw string) error {
+	_, err := ParseTrustedProxyPrefix(raw)
+	return err
 }
 
 func validateHTTPURL(raw string) error {

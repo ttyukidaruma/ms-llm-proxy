@@ -66,3 +66,53 @@ func TestResolveClientAddrAntiSpoofingAndChainedProxies(t *testing.T) {
 		t.Fatalf("expected 203.0.113.42 after config reload, got %q", got)
 	}
 }
+
+func TestResolveClientAddrIPv6ZonesMalformedFallbackAndMappedCIDR(t *testing.T) {
+	// 1. Zoned IPv6 peer and zoned IPv6 hops must match unzoned trusted prefixes.
+	trustedLinkLocal, err := ParseTrustedProxies([]string{"fe80::/10", "10.0.0.0/8"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+
+	rZonedPeer := httptest.NewRequest(http.MethodGet, "/", nil)
+	rZonedPeer.RemoteAddr = "[fe80::1%eth0]:443"
+	rZonedPeer.Header.Set("X-Forwarded-For", "203.0.113.55, fe80::2%eth1")
+	if got := ResolveClientAddr(rZonedPeer, trustedLinkLocal); got != "203.0.113.55" {
+		t.Fatalf("expected 203.0.113.55 for zoned IPv6 peer and hop, got %q", got)
+	}
+
+	rZonedClient := httptest.NewRequest(http.MethodGet, "/", nil)
+	rZonedClient.RemoteAddr = "[fe80::1%eth0]:443"
+	rZonedClient.Header.Set("X-Forwarded-For", "2001:db8::9%eth0")
+	if got := ResolveClientAddr(rZonedClient, trustedLinkLocal); got != "2001:db8::9" {
+		t.Fatalf("expected unzoned 2001:db8::9, got %q", got)
+	}
+
+	// 2. Malformed hop before a trusted suffix must fall back to direct peer (r.RemoteAddr),
+	// NOT to the intermediate trusted hop.
+	rMalformedAfterTrusted := httptest.NewRequest(http.MethodGet, "/", nil)
+	rMalformedAfterTrusted.RemoteAddr = "10.0.0.5:1234"
+	rMalformedAfterTrusted.Header.Set("X-Forwarded-For", "garbage, 10.0.0.2")
+	if got := ResolveClientAddr(rMalformedAfterTrusted, trustedLinkLocal); got != "10.0.0.5:1234" {
+		t.Fatalf("expected direct peer fallback 10.0.0.5:1234, got %q", got)
+	}
+
+	// 3. IPv4-mapped IPv6 CIDRs: /112 maps cleanly to IPv4 /16; < /96 is rejected cleanly.
+	mappedValid, err := ParseTrustedProxies([]string{"::ffff:10.10.0.0/112"})
+	if err != nil {
+		t.Fatalf("expected valid ::ffff:10.10.0.0/112, got err: %v", err)
+	}
+	if len(mappedValid) != 1 || !mappedValid[0].IsValid() || mappedValid[0].String() != "10.10.0.0/16" {
+		t.Fatalf("unexpected normalized prefix: %+v", mappedValid)
+	}
+	rMapped := httptest.NewRequest(http.MethodGet, "/", nil)
+	rMapped.RemoteAddr = "10.10.5.9:8443"
+	rMapped.Header.Set("X-Forwarded-For", "198.51.100.25")
+	if got := ResolveClientAddr(rMapped, mappedValid); got != "198.51.100.25" {
+		t.Fatalf("expected 198.51.100.25 via mapped CIDR, got %q", got)
+	}
+
+	if _, err := ParseTrustedProxies([]string{"::ffff:10.10.0.0/80"}); err == nil {
+		t.Fatalf("expected error for IPv4-mapped IPv6 CIDR with prefix length < 96")
+	}
+}
