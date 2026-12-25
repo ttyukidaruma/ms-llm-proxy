@@ -53,8 +53,9 @@ type histBucketState struct {
 type Registry struct {
 	inflight atomic.Int64
 
-	auditHealthyFn func() bool
-	auditDroppedFn func() int64
+	auditHealthyFn  func() bool
+	auditDroppedFn  func() int64
+	tlsCertExpiryFn func() time.Time
 
 	mu         sync.Mutex
 	requests   map[reqKey]uint64
@@ -79,6 +80,16 @@ func NewRegistry(auditHealthyFn func() bool, auditDroppedFn func() int64) *Regis
 		fallbacks:      make(map[fallbackKey]uint64),
 		guardrails:     make(map[guardrailKey]uint64),
 	}
+}
+
+// SetTLSCertExpiryFunc registers a callback returning the active server TLS certificate's NotAfter time.
+func (r *Registry) SetTLSCertExpiryFunc(fn func() time.Time) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.tlsCertExpiryFn = fn
+	r.mu.Unlock()
 }
 
 // IncInflight increments the active LLM request gauge and returns an idempotent decrement function.
@@ -241,6 +252,7 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	for k, v := range r.guardrails {
 		grSnap[k] = v
 	}
+	tlsExpiryFn := r.tlsCertExpiryFn
 	r.mu.Unlock()
 
 	var b strings.Builder
@@ -248,6 +260,14 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	b.WriteString("# HELP foundry_proxy_inflight_requests Current number of in-flight LLM requests.\n")
 	b.WriteString("# TYPE foundry_proxy_inflight_requests gauge\n")
 	fmt.Fprintf(&b, "foundry_proxy_inflight_requests %d\n", r.inflight.Load())
+
+	if tlsExpiryFn != nil {
+		if exp := tlsExpiryFn(); !exp.IsZero() {
+			b.WriteString("# HELP foundry_proxy_tls_cert_expiry_timestamp_seconds Unix timestamp when the active server TLS certificate expires.\n")
+			b.WriteString("# TYPE foundry_proxy_tls_cert_expiry_timestamp_seconds gauge\n")
+			fmt.Fprintf(&b, "foundry_proxy_tls_cert_expiry_timestamp_seconds %d\n", exp.UTC().Unix())
+		}
+	}
 
 	if r.auditHealthyFn != nil {
 		healthy := 0

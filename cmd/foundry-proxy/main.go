@@ -261,6 +261,9 @@ func runServe(args []string, stdout io.Writer) error {
 			return fmt.Errorf("init server TLS: %w", err)
 		}
 		certReloader = reloader
+		if metricsReg != nil {
+			metricsReg.SetTLSCertExpiryFunc(certReloader.CertNotAfter)
+		}
 		srv.TLSConfig = tlsCfg
 		ln, err = tls.Listen("tcp", cfg.Server.ListenAddr, tlsCfg)
 		if err != nil {
