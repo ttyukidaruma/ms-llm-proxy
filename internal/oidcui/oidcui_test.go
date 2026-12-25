@@ -827,3 +827,99 @@ func TestOIDC_UsabilityImprovements_ASVSL2Compliant(t *testing.T) {
 		t.Fatalf("expected copy button and quick setup snippet on PAT issuance response:\n%s", createHTML)
 	}
 }
+
+func TestOIDCCallbackFailureAuditUsesResolvedClientIP(t *testing.T) {
+	var idpURL string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 idpURL,
+				"authorization_endpoint": idpURL + "/authorize",
+				"token_endpoint":         idpURL + "/token",
+				"jwks_uri":               idpURL + "/jwks",
+			})
+		case "/jwks":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idp.Close()
+	idpURL = idp.URL
+
+	t.Setenv("TEST_OIDC_CB_SECRET", "test-secret")
+	t.Setenv("TEST_OIDC_CB_SESSION_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef")
+
+	var logBuf bytes.Buffer
+	auditLogger, err := audit.New(config.AuditConfig{EnablePayloadCapture: false}, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auditLogger.Shutdown(context.Background())
+
+	store, err := patstore.Open(filepath.Join(t.TempDir(), "pats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			AuthFailureRPM: 60,
+			TrustedProxies: []string{"10.10.0.0/16"},
+		},
+		OIDC: config.OIDCConfig{
+			Enabled:                      true,
+			IssuerURL:                    idpURL,
+			ClientID:                     "test-client",
+			ClientSecretEnv:              "TEST_OIDC_CB_SECRET",
+			RedirectURL:                  "http://127.0.0.1:8080/auth/callback",
+			SessionKeyEnv:                "TEST_OIDC_CB_SESSION_KEY",
+			SessionIdleTimeoutMin:        60,
+			SessionMaxLifetimeMin:        1440,
+			PATStorePath:                 filepath.Join(t.TempDir(), "pats.json"),
+			PATMaxTTLDays:                30,
+			DefaultRPMLimit:              60,
+			DefaultMaxConcurrentRequests: 4,
+			DefaultAllowedModels:         []string{"gpt-5"},
+		},
+	}
+	holder := config.NewHolder(cfg)
+	h, err := New(context.Background(), holder, store, auditLogger, &Options{
+		HTTPClient: idp.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	// 1. Missing login cookie -> missing_login_state must log resolved client IP, not proxy IP.
+	reqMissing := httptest.NewRequest(http.MethodGet, "/auth/callback?state=abc&code=123", nil)
+	reqMissing.RemoteAddr = "10.10.1.5:51000"
+	reqMissing.Header.Set("X-Forwarded-For", "203.0.113.88")
+	recMissing := httptest.NewRecorder()
+	mux.ServeHTTP(recMissing, reqMissing)
+	if recMissing.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on missing login state, got %d", recMissing.Code)
+	}
+	if !strings.Contains(logBuf.String(), "remote=203.0.113.88") || strings.Contains(logBuf.String(), "10.10.1.5") {
+		t.Fatalf("expected resolved client IP in missing_login_state audit, got:\n%s", logBuf.String())
+	}
+
+	// 2. Tampered login cookie -> invalid_or_expired_state must also log resolved client IP.
+	logBuf.Reset()
+	reqInvalid := httptest.NewRequest(http.MethodGet, "/auth/callback?state=abc&code=123", nil)
+	reqInvalid.RemoteAddr = "10.10.1.5:51001"
+	reqInvalid.Header.Set("X-Forwarded-For", "203.0.113.89")
+	reqInvalid.AddCookie(&http.Cookie{Name: h.loginCookieName, Value: "tampered-cookie"})
+	recInvalid := httptest.NewRecorder()
+	mux.ServeHTTP(recInvalid, reqInvalid)
+	if recInvalid.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid login state, got %d", recInvalid.Code)
+	}
+	if !strings.Contains(logBuf.String(), "remote=203.0.113.89") || strings.Contains(logBuf.String(), "10.10.1.5") {
+		t.Fatalf("expected resolved client IP in invalid_or_expired_state audit, got:\n%s", logBuf.String())
+	}
+}
