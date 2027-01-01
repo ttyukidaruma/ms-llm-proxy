@@ -542,3 +542,54 @@ func TestLiteLLMInspiredConfigValidationAndResolution(t *testing.T) {
 		})
 	}
 }
+
+func TestAllAPIKeyEnvsCollectsOnlyActiveRouteNames(t *testing.T) {
+	raw := `{
+		"foundry": {
+			"default_endpoint": "https://example.openai.azure.com",
+			"auth": {"mode": "api_key", "api_key_env": "DEFAULT_KEY"},
+			"model_mappings": {
+				"shadowed-mapping": {
+					"api_key_env": "UNUSED_MAPPING_KEY",
+					"targets": [
+						{"id": "t1", "deployment": "d1", "api_key_env": "TARGET_KEY_1"},
+						{"id": "t2", "deployment": "d2", "api_key_env": "TARGET_KEY_2"}
+					]
+				},
+				"partially-overridden": {
+					"api_key_env": "PARTIAL_MAPPING_KEY",
+					"targets": [
+						{"id": "p1", "deployment": "d3", "api_key_env": "TARGET_KEY_3"},
+						{"id": "p2", "deployment": "d4"}
+					]
+				},
+				"single-model": {
+					"deployment": "d5",
+					"api_key_env": "SINGLE_MAPPING_KEY"
+				}
+			}
+		},
+		"audit": {"enable_payload_capture": false}
+	}`
+	cfg, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	got := cfg.AllAPIKeyEnvs()
+	want := []string{
+		"DEFAULT_KEY",
+		"PARTIAL_MAPPING_KEY",
+		"SINGLE_MAPPING_KEY",
+		"TARGET_KEY_1",
+		"TARGET_KEY_2",
+		"TARGET_KEY_3",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("AllAPIKeyEnvs() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("AllAPIKeyEnvs()[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}
