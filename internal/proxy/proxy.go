@@ -373,7 +373,20 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	start := h.nowFn().UTC()
 	reqID := audit.NewRequestID(start)
 	w.Header().Set("X-Request-Id", reqID)
+	reqAuth := h.foundryAuth
+	var snapBefore foundry.AuthProvider
+	if sp, ok := h.foundryAuth.(foundry.SnapshotProvider); ok {
+		snapBefore = sp.Snapshot()
+	}
 	cfg := h.cfgHolder.Get()
+	if sp, ok := h.foundryAuth.(foundry.SnapshotProvider); ok {
+		snapAfter := sp.Snapshot()
+		if snapBefore != nil {
+			reqAuth = &chainedAuthProvider{primary: snapBefore, fallback: snapAfter}
+		} else {
+			reqAuth = snapAfter
+		}
+	}
 
 	decInflight := h.metrics.IncInflight()
 	defer decInflight()
@@ -567,6 +580,8 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		finalRespBytes     int64
 		finalCaptured      []byte
 		finalTruncated     bool
+		finalStreamUsage   Usage
+		finalHasStreamUse  bool
 		finalErr           string
 		aborted            bool
 		streamTimedOut     bool
@@ -637,7 +652,13 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		outReq.Header.Set("Content-Length", strconv.Itoa(len(transformedBody)))
 		outReq.Header.Set("X-Request-Id", reqID)
 
-		if err := h.foundryAuth.ApplyAuth(proxyCtx, outReq, route.ManagedIdentityResource); err != nil {
+		var authErr error
+		if targetAuth, ok := reqAuth.(foundry.TargetAuthProvider); ok {
+			authErr = targetAuth.ApplyAuthForTarget(proxyCtx, outReq, route.ManagedIdentityResource, route.APIKeyEnv)
+		} else {
+			authErr = reqAuth.ApplyAuth(proxyCtx, outReq, route.ManagedIdentityResource)
+		}
+		if authErr != nil {
 			if attempt+1 < maxAttempts {
 				continue
 			}
@@ -718,11 +739,13 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.StatusCode)
 
 		var (
-			capMu        sync.Mutex
-			capturedData []byte
-			totalBytes   int64
-			truncated    bool
-			streamCause  atomic.Int32
+			capMu          sync.Mutex
+			capturedData   []byte
+			totalBytes     int64
+			truncated      bool
+			streamUsage    Usage
+			hasStreamUsage bool
+			streamCause    atomic.Int32
 		)
 		stopClientWatch := context.AfterFunc(r.Context(), func() {
 			streamCause.CompareAndSwap(streamEndNone, streamEndClientAborted)
@@ -730,15 +753,19 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		capRC := newCaptureReadCloser(
 			resp.Body,
 			cfg.Server.MaxResponseCaptureBytes,
+			cfg.Audit.EnablePayloadCapture,
+			finalCT,
 			streamIdleTimeout,
 			r.Context(),
 			&streamCause,
 			cancelProxy,
-			func(data []byte, total int64, trunc bool) {
+			func(data []byte, total int64, trunc bool, su Usage, hasSU bool) {
 				capMu.Lock()
 				capturedData = data
 				totalBytes = total
 				truncated = trunc
+				streamUsage = su
+				hasStreamUsage = hasSU
 				capMu.Unlock()
 			},
 		)
@@ -752,6 +779,8 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		finalCaptured = capturedData
 		finalRespBytes = totalBytes
 		finalTruncated = truncated
+		finalStreamUsage = streamUsage
+		finalHasStreamUse = hasStreamUsage
 		capMu.Unlock()
 
 		switch streamCause.Load() {
@@ -778,7 +807,12 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		aborted = true
 	}
 
-	usage := ExtractUsageDetails(finalCT, finalCaptured)
+	var usage Usage
+	if finalHasStreamUse {
+		usage = finalStreamUsage
+	} else {
+		usage = ExtractUsageDetails(finalCT, finalCaptured)
+	}
 	if totalTokens := usage.PromptTokens + usage.CompletionTokens; totalTokens > 0 && principal.TPMLimit > 0 {
 		h.limiter.RecordTokens(principal.UserID, principal.TPMLimit, totalTokens)
 	}
@@ -1208,13 +1242,15 @@ const (
 )
 
 type captureReadCloser struct {
-	rc          io.ReadCloser
-	maxCapture  int64
-	idleTimeout time.Duration
-	clientCtx   context.Context
-	cause       *atomic.Int32
-	cancelFn    context.CancelFunc
-	onClose     func(captured []byte, total int64, truncated bool)
+	rc             io.ReadCloser
+	maxCapture     int64
+	capturePayload bool
+	idleTimeout    time.Duration
+	clientCtx      context.Context
+	cause          *atomic.Int32
+	cancelFn       context.CancelFunc
+	usageParser    *StreamUsageParser
+	onClose        func(captured []byte, total int64, truncated bool, streamUsage Usage, hasStreamUsage bool)
 
 	timedOut  atomic.Bool
 	mu        sync.Mutex
@@ -1228,23 +1264,27 @@ type captureReadCloser struct {
 func newCaptureReadCloser(
 	rc io.ReadCloser,
 	maxCapture int64,
+	capturePayload bool,
+	contentType string,
 	idleTimeout time.Duration,
 	clientCtx context.Context,
 	cause *atomic.Int32,
 	cancelFn context.CancelFunc,
-	onClose func(captured []byte, total int64, truncated bool),
+	onClose func(captured []byte, total int64, truncated bool, streamUsage Usage, hasStreamUsage bool),
 ) *captureReadCloser {
 	if cause == nil {
 		cause = &atomic.Int32{}
 	}
 	return &captureReadCloser{
-		rc:          rc,
-		maxCapture:  maxCapture,
-		idleTimeout: idleTimeout,
-		clientCtx:   clientCtx,
-		cause:       cause,
-		cancelFn:    cancelFn,
-		onClose:     onClose,
+		rc:             rc,
+		maxCapture:     maxCapture,
+		capturePayload: capturePayload,
+		idleTimeout:    idleTimeout,
+		clientCtx:      clientCtx,
+		cause:          cause,
+		cancelFn:       cancelFn,
+		usageParser:    NewStreamUsageParser(contentType),
+		onClose:        onClose,
 	}
 }
 
@@ -1292,20 +1332,30 @@ func (c *captureReadCloser) Read(p []byte) (int, error) {
 	if n > 0 {
 		c.mu.Lock()
 		c.total += int64(n)
-		if c.maxCapture <= 0 {
-			c.buf.Write(p[:n])
-		} else {
-			rem := c.maxCapture - int64(c.buf.Len())
-			if rem > 0 {
-				toWrite := int64(n)
-				if toWrite > rem {
-					toWrite = rem
+		if c.usageParser != nil {
+			c.usageParser.Feed(p[:n])
+		}
+		// Skip response buffering when Layer 2 payload capture is disabled and the stream is SSE,
+		// because StreamUsageParser extracts usage incrementally without retaining the full stream.
+		if c.capturePayload || c.usageParser == nil || !c.usageParser.IsSSE() {
+			if c.maxCapture <= 0 {
+				c.buf.Write(p[:n])
+			} else {
+				rem := c.maxCapture - int64(c.buf.Len())
+				if rem > 0 {
+					toWrite := int64(n)
+					if toWrite > rem {
+						toWrite = rem
+						c.truncated = true
+					}
+					c.buf.Write(p[:toWrite])
+				} else {
 					c.truncated = true
 				}
-				c.buf.Write(p[:toWrite])
-			} else {
-				c.truncated = true
 			}
+		} else if c.buf.Len() > 0 || c.truncated {
+			c.buf.Reset()
+			c.truncated = false
 		}
 		c.mu.Unlock()
 	}
@@ -1319,12 +1369,18 @@ func (c *captureReadCloser) Close() error {
 		if c.timer != nil {
 			c.timer.Stop()
 		}
+		var streamUsage Usage
+		var hasStreamUsage bool
+		if c.usageParser != nil {
+			c.usageParser.Finish()
+			streamUsage, hasStreamUsage = c.usageParser.Usage()
+		}
 		data := append([]byte(nil), c.buf.Bytes()...)
 		total := c.total
 		truncated := c.truncated
 		c.mu.Unlock()
 		if c.onClose != nil {
-			c.onClose(data, total, truncated)
+			c.onClose(data, total, truncated, streamUsage, hasStreamUsage)
 		}
 	})
 	return err
@@ -1384,4 +1440,34 @@ func writeOpenAIError(w http.ResponseWriter, status int, errType, msg string) {
 			"type":    errType,
 		},
 	})
+}
+
+type chainedAuthProvider struct {
+	primary  foundry.AuthProvider
+	fallback foundry.AuthProvider
+}
+
+func (c *chainedAuthProvider) ApplyAuth(ctx context.Context, req *http.Request, resourceOverride string) error {
+	if err := c.primary.ApplyAuth(ctx, req, resourceOverride); err == nil {
+		return nil
+	}
+	return c.fallback.ApplyAuth(ctx, req, resourceOverride)
+}
+
+func (c *chainedAuthProvider) ApplyAuthForTarget(ctx context.Context, req *http.Request, resourceOverride, apiKeyEnvOverride string) error {
+	if p, ok := c.primary.(foundry.TargetAuthProvider); ok {
+		if err := p.ApplyAuthForTarget(ctx, req, resourceOverride, apiKeyEnvOverride); err == nil {
+			return nil
+		}
+	} else if err := c.primary.ApplyAuth(ctx, req, resourceOverride); err == nil {
+		return nil
+	}
+	if f, ok := c.fallback.(foundry.TargetAuthProvider); ok {
+		return f.ApplyAuthForTarget(ctx, req, resourceOverride, apiKeyEnvOverride)
+	}
+	return c.fallback.ApplyAuth(ctx, req, resourceOverride)
+}
+
+func (c *chainedAuthProvider) CheckReady(ctx context.Context) error {
+	return c.primary.CheckReady(ctx)
 }

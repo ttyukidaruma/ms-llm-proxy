@@ -142,6 +142,7 @@ type ModelTarget struct {
 	Endpoint                string `json:"endpoint,omitempty"`
 	APIStyle                string `json:"api_style,omitempty"`
 	APIVersion              string `json:"api_version,omitempty"`
+	APIKeyEnv               string `json:"api_key_env,omitempty"`
 	ManagedIdentityResource string `json:"managed_identity_resource,omitempty"`
 	Weight                  int    `json:"weight,omitempty"`
 	Priority                int    `json:"priority,omitempty"`
@@ -153,6 +154,7 @@ type ModelMapping struct {
 	Endpoint                string         `json:"endpoint,omitempty"`
 	APIStyle                string         `json:"api_style,omitempty"`
 	APIVersion              string         `json:"api_version,omitempty"`
+	APIKeyEnv               string         `json:"api_key_env,omitempty"`
 	ManagedIdentityResource string         `json:"managed_identity_resource,omitempty"`
 	Targets                 []ModelTarget  `json:"targets,omitempty"`
 	FallbackModels          []string       `json:"fallback_models,omitempty"`
@@ -175,6 +177,7 @@ type ResolvedModelRoute struct {
 	APIStyle                string
 	APIVersion              string
 	ExplicitAPIVersion      string
+	APIKeyEnv               string
 	ManagedIdentityResource string
 	Weight                  int
 	Priority                int
@@ -797,6 +800,13 @@ func (c *Config) ResolveModelTargets(model string) ([]ResolvedModelRoute, string
 		if miRes == "" {
 			miRes = c.Foundry.Auth.ManagedIdentityResource
 		}
+		apiKeyEnv := strings.TrimSpace(tgt.APIKeyEnv)
+		if apiKeyEnv == "" {
+			apiKeyEnv = strings.TrimSpace(m.APIKeyEnv)
+		}
+		if apiKeyEnv == "" {
+			apiKeyEnv = strings.TrimSpace(c.Foundry.Auth.APIKeyEnv)
+		}
 		weight := tgt.Weight
 		if weight <= 0 {
 			weight = 1
@@ -819,6 +829,7 @@ func (c *Config) ResolveModelTargets(model string) ([]ResolvedModelRoute, string
 			APIStyle:                style,
 			APIVersion:              ver,
 			ExplicitAPIVersion:      explicitVer,
+			APIKeyEnv:               apiKeyEnv,
 			ManagedIdentityResource: miRes,
 			Weight:                  weight,
 			Priority:                tgt.Priority,
@@ -844,11 +855,47 @@ func (c *Config) ResolveModelTargets(model string) ([]ResolvedModelRoute, string
 		Endpoint:                m.Endpoint,
 		APIStyle:                m.APIStyle,
 		APIVersion:              m.APIVersion,
+		APIKeyEnv:               m.APIKeyEnv,
 		ManagedIdentityResource: m.ManagedIdentityResource,
 		Weight:                  1,
 		Priority:                0,
 	}
 	return []ResolvedModelRoute{buildRoute(0, single)}, canonical, true
+}
+
+// AllAPIKeyEnvs returns the sorted, deduplicated list of secret env/credential names
+// actively referenced by foundry.auth.api_key_env and resolved model routes.
+func (c *Config) AllAPIKeyEnvs() []string {
+	if c == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			seen[v] = struct{}{}
+		}
+	}
+	add(c.Foundry.Auth.APIKeyEnv)
+	for _, m := range c.Foundry.ModelMappings {
+		if len(m.Targets) == 0 {
+			add(m.APIKeyEnv)
+			continue
+		}
+		for _, tgt := range m.Targets {
+			if strings.TrimSpace(tgt.APIKeyEnv) != "" {
+				add(tgt.APIKeyEnv)
+			} else {
+				add(m.APIKeyEnv)
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // FallbackModelsFor returns the ordered list of configured fallback models for canonicalModel.
