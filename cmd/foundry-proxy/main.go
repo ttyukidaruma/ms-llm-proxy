@@ -366,6 +366,7 @@ func runServe(args []string, stdout io.Writer) error {
 	var metricsAuthToken string
 	if cfg.Metrics.Enabled {
 		metricsReg = metrics.NewRegistry(auditLogger.IsHealthy, auditLogger.DroppedCount)
+		metricsReg.SetAuditSpoolMetricsFuncs(auditLogger.QueueLength, auditLogger.QueueCapacity, auditLogger.SpoolFreeBytes)
 		if tokenEnv := strings.TrimSpace(cfg.Metrics.AuthTokenEnv); tokenEnv != "" {
 			metricsAuthToken, err = config.LoadSecret(tokenEnv)
 			if err != nil {
@@ -705,6 +706,9 @@ func diffAuditConfig(active, next config.AuditConfig) []string {
 	}
 	if active.ChainHMACKeyEnv != next.ChainHMACKeyEnv {
 		changed = append(changed, "chain_hmac_key_env")
+	}
+	if active.RetentionDays != next.RetentionDays {
+		changed = append(changed, "retention_days")
 	}
 	if len(changed) == 0 && active != next {
 		changed = append(changed, "audit")

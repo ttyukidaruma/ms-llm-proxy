@@ -12,6 +12,11 @@ import (
 
 func TestRegistryPrometheusOutputAndConcurrency(t *testing.T) {
 	reg := NewRegistry(func() bool { return true }, func() int64 { return 2 })
+	reg.SetAuditSpoolMetricsFuncs(
+		func() int { return 5 },
+		func() int { return 256 },
+		func() (uint64, bool) { return 4294967296, true },
+	)
 	expTime := time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)
 	reg.SetTLSCertExpiryFunc(func() time.Time { return expTime })
 
@@ -41,6 +46,9 @@ func TestRegistryPrometheusOutputAndConcurrency(t *testing.T) {
 		"foundry_proxy_tls_cert_expiry_timestamp_seconds 1811808000",
 		"foundry_proxy_audit_healthy 1",
 		"foundry_proxy_audit_dropped_total 2",
+		"foundry_proxy_audit_queue_length 5",
+		"foundry_proxy_audit_queue_capacity 256",
+		"foundry_proxy_audit_spool_free_bytes 4294967296",
 		`foundry_proxy_requests_total{endpoint="/v1/chat/completions",model="gpt-5",outcome="ok",status_class="2xx"} 8`,
 		`foundry_proxy_request_duration_seconds_count{endpoint="/v1/chat/completions"} 8`,
 		`foundry_proxy_upstream_ttfb_seconds_count{model="gpt-5"} 8`,

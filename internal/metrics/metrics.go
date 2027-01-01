@@ -55,6 +55,9 @@ type Registry struct {
 
 	auditHealthyFn  func() bool
 	auditDroppedFn  func() int64
+	auditQueueLenFn func() int
+	auditQueueCapFn func() int
+	spoolFreeFn     func() (uint64, bool)
 	tlsCertExpiryFn func() time.Time
 
 	mu           sync.Mutex
@@ -82,6 +85,19 @@ func NewRegistry(auditHealthyFn func() bool, auditDroppedFn func() int64) *Regis
 		fallbacks:      make(map[fallbackKey]uint64),
 		guardrails:     make(map[guardrailKey]uint64),
 	}
+}
+
+// SetAuditSpoolMetricsFuncs registers callbacks for Layer 2 audit queue depth, capacity,
+// and spool filesystem free space so operators can alert before Fail-Closed triggers.
+func (r *Registry) SetAuditSpoolMetricsFuncs(queueLenFn, queueCapFn func() int, spoolFreeFn func() (uint64, bool)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.auditQueueLenFn = queueLenFn
+	r.auditQueueCapFn = queueCapFn
+	r.spoolFreeFn = spoolFreeFn
+	r.mu.Unlock()
 }
 
 // SetTLSCertExpiryFunc registers a callback returning the active server TLS certificate's NotAfter time.
@@ -299,6 +315,9 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	for k, v := range r.guardrails {
 		grSnap[k] = v
 	}
+	queueLenFn := r.auditQueueLenFn
+	queueCapFn := r.auditQueueCapFn
+	spoolFreeFn := r.spoolFreeFn
 	tlsExpiryFn := r.tlsCertExpiryFn
 	r.mu.Unlock()
 
@@ -329,6 +348,23 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 		b.WriteString("# HELP foundry_proxy_audit_dropped_total Total number of dropped Layer 2 audit payloads.\n")
 		b.WriteString("# TYPE foundry_proxy_audit_dropped_total counter\n")
 		fmt.Fprintf(&b, "foundry_proxy_audit_dropped_total %d\n", r.auditDroppedFn())
+	}
+	if queueLenFn != nil {
+		b.WriteString("# HELP foundry_proxy_audit_queue_length Current number of queued Layer 2 audit jobs.\n")
+		b.WriteString("# TYPE foundry_proxy_audit_queue_length gauge\n")
+		fmt.Fprintf(&b, "foundry_proxy_audit_queue_length %d\n", queueLenFn())
+	}
+	if queueCapFn != nil {
+		b.WriteString("# HELP foundry_proxy_audit_queue_capacity Configured capacity of the Layer 2 audit queue.\n")
+		b.WriteString("# TYPE foundry_proxy_audit_queue_capacity gauge\n")
+		fmt.Fprintf(&b, "foundry_proxy_audit_queue_capacity %d\n", queueCapFn())
+	}
+	if spoolFreeFn != nil {
+		if freeBytes, ok := spoolFreeFn(); ok {
+			b.WriteString("# HELP foundry_proxy_audit_spool_free_bytes Available free bytes on the Layer 2 audit spool filesystem.\n")
+			b.WriteString("# TYPE foundry_proxy_audit_spool_free_bytes gauge\n")
+			fmt.Fprintf(&b, "foundry_proxy_audit_spool_free_bytes %d\n", freeBytes)
+		}
 	}
 
 	if len(reqSnap) > 0 {

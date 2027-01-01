@@ -203,7 +203,12 @@ type AuditConfig struct {
 	MaxConsecutiveErrors int    `json:"max_consecutive_errors"`
 	EnableHashChain      bool   `json:"enable_hash_chain,omitempty"`
 	ChainHMACKeyEnv      string `json:"chain_hmac_key_env,omitempty"`
+	RetentionDays        int    `json:"retention_days,omitempty"`
 }
+
+// MaxAuditRetentionDays caps audit.retention_days so calendar arithmetic cannot overflow
+// and produce a future cutoff timestamp.
+const MaxAuditRetentionDays = 36500
 
 // OIDCConfig configures Entra ID OIDC login and self-service PAT management.
 type OIDCConfig struct {
@@ -625,6 +630,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Audit.EnablePayloadCapture && strings.TrimSpace(c.Audit.PayloadSpoolDir) == "" {
 		errs = append(errs, errors.New("audit.payload_spool_dir is required when audit.enable_payload_capture is true"))
+	}
+	if c.Audit.RetentionDays < 0 || c.Audit.RetentionDays > MaxAuditRetentionDays {
+		errs = append(errs, fmt.Errorf("audit.retention_days must be between 0 and %d", MaxAuditRetentionDays))
 	}
 
 	if _, err := time.LoadLocation(c.Budget.Timezone); err != nil {

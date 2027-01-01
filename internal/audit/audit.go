@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -171,6 +172,7 @@ type Logger struct {
 	queue        chan job
 	wg           sync.WaitGroup
 	queueMu      sync.RWMutex
+	spoolMu      sync.RWMutex
 	closed       bool
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
@@ -266,6 +268,11 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 		}
 	}
 
+	if cfg.EnablePayloadCapture && cfg.RetentionDays > 0 {
+		l.wg.Add(1)
+		go l.retentionLoop()
+	}
+
 	return l, nil
 }
 
@@ -306,6 +313,201 @@ func (l *Logger) IsHealthy() bool {
 // DroppedCount returns the number of dropped Layer 2 payloads since startup.
 func (l *Logger) DroppedCount() int64 {
 	return l.droppedCount.Load()
+}
+
+// QueueLength returns the current number of buffered Layer 2 audit jobs waiting for persistence.
+func (l *Logger) QueueLength() int {
+	if l == nil {
+		return 0
+	}
+	return len(l.queue)
+}
+
+// QueueCapacity returns the configured capacity of the Layer 2 async audit queue.
+func (l *Logger) QueueCapacity() int {
+	if l == nil {
+		return 0
+	}
+	return cap(l.queue)
+}
+
+// SpoolFreeBytes returns the available bytes on the Layer 2 spool filesystem when payload capture is enabled.
+func (l *Logger) SpoolFreeBytes() (uint64, bool) {
+	if l == nil || !l.cfg.EnablePayloadCapture || strings.TrimSpace(l.cfg.PayloadSpoolDir) == "" {
+		return 0, false
+	}
+	l.healthMu.Lock()
+	fn := l.freeBytesFn
+	l.healthMu.Unlock()
+	if fn == nil {
+		return 0, false
+	}
+	free, err := fn(l.cfg.PayloadSpoolDir)
+	if err != nil {
+		return 0, false
+	}
+	return free, true
+}
+
+func (l *Logger) isShuttingDown() bool {
+	if l == nil || l.shutdownCh == nil {
+		return false
+	}
+	select {
+	case <-l.shutdownCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// PruneExpired removes Layer 2 spool YYYY/MM/DD date directories strictly older than
+// audit.retention_days relative to now (UTC). When retention_days <= 0, no files are deleted.
+func (l *Logger) PruneExpired(now time.Time) (int, error) {
+	if l == nil || !l.cfg.EnablePayloadCapture || l.cfg.RetentionDays <= 0 || strings.TrimSpace(l.cfg.PayloadSpoolDir) == "" {
+		return 0, nil
+	}
+	if l.cfg.RetentionDays > config.MaxAuditRetentionDays {
+		return 0, fmt.Errorf("invalid audit retention_days %d (max %d)", l.cfg.RetentionDays, config.MaxAuditRetentionDays)
+	}
+
+	today := now.UTC().Truncate(24 * time.Hour)
+	cutoff := today.AddDate(0, 0, -l.cfg.RetentionDays)
+	if !cutoff.Before(today) {
+		return 0, fmt.Errorf("invalid audit retention cutoff computed for retention_days=%d", l.cfg.RetentionDays)
+	}
+
+	if l.isShuttingDown() {
+		return 0, nil
+	}
+	years, err := os.ReadDir(l.cfg.PayloadSpoolDir)
+	if err != nil {
+		return 0, fmt.Errorf("read spool dir: %w", err)
+	}
+
+	removedDirs := 0
+	var firstErr error
+	for _, yEnt := range years {
+		if l.isShuttingDown() {
+			break
+		}
+		if !yEnt.IsDir() || len(yEnt.Name()) != 4 || !isAllASCII(yEnt.Name()) {
+			continue
+		}
+		yearPath := filepath.Join(l.cfg.PayloadSpoolDir, yEnt.Name())
+		months, mErr := os.ReadDir(yearPath)
+		if mErr != nil {
+			if firstErr == nil {
+				firstErr = mErr
+			}
+			continue
+		}
+		for _, mEnt := range months {
+			if l.isShuttingDown() {
+				break
+			}
+			if !mEnt.IsDir() || len(mEnt.Name()) != 2 || !isAllASCII(mEnt.Name()) {
+				continue
+			}
+			monthNum, convErr := strconv.Atoi(mEnt.Name())
+			if convErr != nil || monthNum < 1 || monthNum > 12 {
+				continue
+			}
+			monthPath := filepath.Join(yearPath, mEnt.Name())
+			days, dErr := os.ReadDir(monthPath)
+			if dErr != nil {
+				if firstErr == nil {
+					firstErr = dErr
+				}
+				continue
+			}
+			for _, dEnt := range days {
+				if l.isShuttingDown() {
+					break
+				}
+				if !dEnt.IsDir() || len(dEnt.Name()) != 2 || !isAllASCII(dEnt.Name()) {
+					continue
+				}
+				dayTime, parseErr := time.Parse("2006/01/02", yEnt.Name()+"/"+mEnt.Name()+"/"+dEnt.Name())
+				if parseErr != nil {
+					continue
+				}
+				if dayTime.Before(cutoff) {
+					dayPath := filepath.Join(monthPath, dEnt.Name())
+					l.spoolMu.Lock()
+					var rmErr error
+					if !l.isShuttingDown() {
+						rmErr = os.RemoveAll(dayPath)
+					}
+					l.spoolMu.Unlock()
+					if l.isShuttingDown() {
+						break
+					}
+					if rmErr != nil {
+						if firstErr == nil {
+							firstErr = rmErr
+						}
+						continue
+					}
+					removedDirs++
+				}
+			}
+			if l.isShuttingDown() {
+				break
+			}
+			// Remove month dir only if completely empty, synchronized with payload writers.
+			l.spoolMu.Lock()
+			if !l.isShuttingDown() {
+				_ = os.Remove(monthPath)
+			}
+			l.spoolMu.Unlock()
+		}
+		if l.isShuttingDown() {
+			break
+		}
+		l.spoolMu.Lock()
+		if !l.isShuttingDown() {
+			_ = os.Remove(yearPath)
+		}
+		l.spoolMu.Unlock()
+	}
+
+	if removedDirs > 0 {
+		l.LogControl(slog.LevelInfo, "audit_spool_pruned", "system", "", "success",
+			fmt.Sprintf("removed_dirs=%d cutoff=%s", removedDirs, cutoff.Format("2006-01-02")))
+	}
+	return removedDirs, firstErr
+}
+
+func (l *Logger) retentionLoop() {
+	defer l.wg.Done()
+	// Run initial startup cleanup asynchronously so New() returns immediately.
+	if !l.isShuttingDown() {
+		if _, err := l.PruneExpired(time.Now().UTC()); err != nil {
+			l.LogControl(slog.LevelWarn, "audit_spool_pruned", "system", "", "error", err.Error())
+		}
+	}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.shutdownCh:
+			return
+		case now := <-ticker.C:
+			if _, err := l.PruneExpired(now.UTC()); err != nil {
+				l.LogControl(slog.LevelWarn, "audit_spool_pruned", "system", "", "error", err.Error())
+			}
+		}
+	}
+}
+
+func isAllASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 // CheckAdmission validates whether a new LLM request may proceed under the configured failure_mode.
@@ -533,6 +735,9 @@ func (l *Logger) writePayloadAtomic(ts time.Time, requestID string, payload *Pay
 	} else {
 		ts = ts.UTC()
 	}
+	l.spoolMu.RLock()
+	defer l.spoolMu.RUnlock()
+
 	dateRel := filepath.Join(ts.Format("2006"), ts.Format("01"), ts.Format("02"))
 	dirPath := filepath.Join(l.cfg.PayloadSpoolDir, dateRel)
 	if err := os.MkdirAll(dirPath, 0o700); err != nil {
