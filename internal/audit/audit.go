@@ -3,6 +3,7 @@ package audit
 import (
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -119,6 +120,8 @@ type DataPlaneEntry struct {
 	StatusCode         int
 	Outcome            string
 	LatencyMS          int64
+	HasUpstreamTTFB    bool
+	UpstreamTTFBMS     int64
 	PromptTokens       int64
 	CachedPromptTokens int64
 	CompletionTokens   int64
@@ -146,6 +149,7 @@ type PayloadRecord struct {
 	KeyID             string              `json:"key_id"`
 	EndpointPath      string              `json:"endpoint_path"`
 	ModelRequested    string              `json:"model_requested"`
+	ModelServed       string              `json:"model_served,omitempty"`
 	ModelDeployment   string              `json:"model_deployment"`
 	RequestHeaders    map[string][]string `json:"request_headers,omitempty"`
 	RequestBody       string              `json:"request_body"`
@@ -176,14 +180,54 @@ type Logger struct {
 	consecutiveErrors int
 	droppedCount      atomic.Int64
 
+	chainMu        sync.Mutex
+	chainSessionID string
+	chainSeq       uint64
+	chainPrevHash  string
+	chainHMACKey   []byte
+
 	// Injectable for deterministic testing of disk-full conditions.
 	freeBytesFn func(dir string) (uint64, error)
+}
+
+// GenesisChainHash is the initial previous-hash value for sequence 1 in a Layer 1 hash chain.
+const GenesisChainHash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// MinChainHMACKeyBytes is the minimum allowed length in bytes for an audit chain HMAC key.
+const MinChainHMACKeyBytes = 16
+
+// LoadChainHMACKey loads and validates the audit chain HMAC secret from systemd credentials or env.
+func LoadChainHMACKey(envName string) ([]byte, error) {
+	secret, err := config.LoadSecret(envName)
+	if err != nil {
+		return nil, fmt.Errorf("load audit chain HMAC key (%s): %w", envName, err)
+	}
+	if len(secret) < MinChainHMACKeyBytes {
+		return nil, fmt.Errorf("audit chain HMAC key (%s) must be at least %d bytes", envName, MinChainHMACKeyBytes)
+	}
+	return []byte(secret), nil
 }
 
 // New creates and starts a 2-tier Audit Logger.
 func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	}
+	var hmacKey []byte
+	var chainSessionID string
+	if cfg.EnableHashChain {
+		var sb [16]byte
+		if _, err := rand.Read(sb[:]); err != nil {
+			return nil, fmt.Errorf("generate audit chain session ID: %w", err)
+		}
+		chainSessionID = hex.EncodeToString(sb[:])
+		if strings.TrimSpace(cfg.ChainHMACKeyEnv) != "" {
+			var err error
+			hmacKey, err = LoadChainHMACKey(cfg.ChainHMACKeyEnv)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if cfg.EnablePayloadCapture {
 		if err := os.MkdirAll(cfg.PayloadSpoolDir, 0o700); err != nil {
@@ -205,11 +249,14 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 	}
 
 	l := &Logger{
-		cfg:         cfg,
-		slog:        logger,
-		queue:       make(chan job, qSize),
-		shutdownCh:  make(chan struct{}),
-		freeBytesFn: defaultFreeBytes,
+		cfg:            cfg,
+		slog:           logger,
+		queue:          make(chan job, qSize),
+		shutdownCh:     make(chan struct{}),
+		chainSessionID: chainSessionID,
+		chainPrevHash:  GenesisChainHash,
+		chainHMACKey:   hmacKey,
+		freeBytesFn:    defaultFreeBytes,
 	}
 
 	if cfg.EnablePayloadCapture && cfg.FailureMode != config.FailureModeStrictFailClosed {
@@ -220,6 +267,11 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 	}
 
 	return l, nil
+}
+
+// Config returns the startup AuditConfig used by this Logger.
+func (l *Logger) Config() config.AuditConfig {
+	return l.cfg
 }
 
 // SetFreeBytesFunc overrides free-space detection (intended for tests).
@@ -321,14 +373,15 @@ func (l *Logger) CheckAdmission(ctx context.Context) error {
 
 // LogControl emits a Control Plane audit event to Layer 1 (slog JSON).
 func (l *Logger) LogControl(level slog.Level, action, actor, targetKeyID, result, detail string) {
-	l.slog.Log(context.Background(), level, "control_event",
+	attrs := []slog.Attr{
 		slog.String("event_type", "control_event"),
 		slog.String("action", action),
 		slog.String("actor", actor),
 		slog.String("target_key_id", targetKeyID),
 		slog.String("result", result),
 		slog.String("detail", detail),
-	)
+	}
+	l.emitRecord(level, "control_event", attrs)
 }
 
 // LogMetaOnly emits a Layer 1 Data Plane audit event without Layer 2 payload persistence
@@ -564,6 +617,9 @@ func (l *Logger) emitDataPlane(level slog.Level, e DataPlaneEntry) {
 		slog.String("payload_file", e.PayloadFile),
 		slog.String("payload_sha256", e.PayloadSHA256),
 	}
+	if e.HasUpstreamTTFB {
+		attrs = append(attrs, slog.Int64("upstream_ttfb_ms", e.UpstreamTTFBMS))
+	}
 	if e.ModelServed != "" && e.ModelServed != e.ModelRequested {
 		attrs = append(attrs, slog.String("model_served", e.ModelServed))
 	}
@@ -582,7 +638,68 @@ func (l *Logger) emitDataPlane(level slog.Level, e DataPlaneEntry) {
 	if e.ErrorDetail != "" {
 		attrs = append(attrs, slog.String("error_detail", e.ErrorDetail))
 	}
-	l.slog.LogAttrs(context.Background(), level, "llm_request", attrs...)
+	l.emitRecord(level, "llm_request", attrs)
+}
+
+func (l *Logger) emitRecord(level slog.Level, msg string, attrs []slog.Attr) {
+	if !l.cfg.EnableHashChain {
+		l.slog.LogAttrs(context.Background(), level, msg, attrs...)
+		return
+	}
+
+	l.chainMu.Lock()
+	defer l.chainMu.Unlock()
+
+	l.chainSeq++
+	seq := l.chainSeq
+	prev := l.chainPrevHash
+	sessionID := l.chainSessionID
+
+	fields := make(map[string]any, len(attrs)+5)
+	fields["level"] = level.String()
+	fields["msg"] = msg
+	fields["chain_session_id"] = sessionID
+	fields["chain_seq"] = seq
+	fields["chain_prev_hash"] = prev
+	for _, a := range attrs {
+		fields[a.Key] = a.Value.Any()
+	}
+
+	hashHex, err := ComputeChainHash(fields, l.chainHMACKey)
+	if err == nil {
+		l.chainPrevHash = hashHex
+		attrs = append(attrs,
+			slog.String("chain_session_id", sessionID),
+			slog.Uint64("chain_seq", seq),
+			slog.String("chain_prev_hash", prev),
+			slog.String("chain_hash", hashHex),
+		)
+	}
+	l.slog.LogAttrs(context.Background(), level, msg, attrs...)
+}
+
+// ComputeChainHash computes the deterministic SHA-256 (or HMAC-SHA256 when hmacKey is non-empty)
+// digest over canonical JSON fields of a Layer 1 audit entry, excluding transport-added "time"
+// and the "chain_hash" field itself.
+func ComputeChainHash(fields map[string]any, hmacKey []byte) (string, error) {
+	clean := make(map[string]any, len(fields))
+	for k, v := range fields {
+		if k == "time" || k == "chain_hash" {
+			continue
+		}
+		clean[k] = v
+	}
+	canonical, err := json.Marshal(clean)
+	if err != nil {
+		return "", fmt.Errorf("marshal canonical chain entry: %w", err)
+	}
+	if len(hmacKey) > 0 {
+		mac := hmac.New(sha256.New, hmacKey)
+		_, _ = mac.Write(canonical)
+		return hex.EncodeToString(mac.Sum(nil)), nil
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func (l *Logger) recordWriteError(err error) {

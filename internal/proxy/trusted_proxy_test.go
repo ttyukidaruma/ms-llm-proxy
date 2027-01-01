@@ -87,6 +87,10 @@ func TestTrustedProxiesIsolatesClientRateLimitsAndAuditIP(t *testing.T) {
 	if recA1.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for client A1, got %d", recA1.Code)
 	}
+	reqA1ID := recA1.Header().Get("X-Request-Id")
+	if reqA1ID == "" {
+		t.Fatal("expected X-Request-Id header for client A1")
+	}
 
 	reqA2 := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	reqA2.RemoteAddr = "10.10.1.5:40002"
@@ -109,18 +113,21 @@ func TestTrustedProxiesIsolatesClientRateLimitsAndAuditIP(t *testing.T) {
 		t.Fatalf("expected 200 for client B behind same LB, got %d", recB.Code)
 	}
 
-	// 3. Audit log for client A1 must record 203.0.113.10, NOT 10.10.1.5.
-	foundRealIP := false
+	// 3. Audit log specifically for client A1's request must record 203.0.113.10 and outcome=auth_failed, NOT 10.10.1.5.
+	foundA1Entry := false
 	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
 		var entry map[string]any
 		if err := json.Unmarshal([]byte(line), &entry); err == nil {
-			if entry["remote_addr"] == "203.0.113.10" {
-				foundRealIP = true
+			if entry["request_id"] == reqA1ID {
+				foundA1Entry = true
+				if entry["remote_addr"] != "203.0.113.10" || entry["outcome"] != "auth_failed" {
+					t.Fatalf("expected A1 audit entry remote_addr=203.0.113.10 outcome=auth_failed, got %+v", entry)
+				}
 			}
 		}
 	}
-	if !foundRealIP {
-		t.Fatalf("expected audit log to contain extracted client IP 203.0.113.10, got:\n%s", logBuf.String())
+	if !foundA1Entry {
+		t.Fatalf("expected audit log entry for A1 request_id=%s, got:\n%s", reqA1ID, logBuf.String())
 	}
 
 	// 4. Untrusted direct peer (198.51.100.50) attempting to spoof X-Forwarded-For is ignored.

@@ -53,17 +53,19 @@ type histBucketState struct {
 type Registry struct {
 	inflight atomic.Int64
 
-	auditHealthyFn func() bool
-	auditDroppedFn func() int64
+	auditHealthyFn  func() bool
+	auditDroppedFn  func() int64
+	tlsCertExpiryFn func() time.Time
 
-	mu         sync.Mutex
-	requests   map[reqKey]uint64
-	durations  map[string]*histBucketState // keyed by endpoint
-	tokens     map[tokenKey]uint64
-	costNano   map[string]uint64 // keyed by model (stored as nano-USD)
-	retries    map[string]uint64 // keyed by model
-	fallbacks  map[fallbackKey]uint64
-	guardrails map[guardrailKey]uint64
+	mu           sync.Mutex
+	requests     map[reqKey]uint64
+	durations    map[string]*histBucketState // keyed by endpoint
+	upstreamTTFB map[string]*histBucketState // keyed by model
+	tokens       map[tokenKey]uint64
+	costNano     map[string]uint64 // keyed by model (stored as nano-USD)
+	retries      map[string]uint64 // keyed by model
+	fallbacks    map[fallbackKey]uint64
+	guardrails   map[guardrailKey]uint64
 }
 
 // NewRegistry creates a new metrics Registry.
@@ -73,12 +75,23 @@ func NewRegistry(auditHealthyFn func() bool, auditDroppedFn func() int64) *Regis
 		auditDroppedFn: auditDroppedFn,
 		requests:       make(map[reqKey]uint64),
 		durations:      make(map[string]*histBucketState),
+		upstreamTTFB:   make(map[string]*histBucketState),
 		tokens:         make(map[tokenKey]uint64),
 		costNano:       make(map[string]uint64),
 		retries:        make(map[string]uint64),
 		fallbacks:      make(map[fallbackKey]uint64),
 		guardrails:     make(map[guardrailKey]uint64),
 	}
+}
+
+// SetTLSCertExpiryFunc registers a callback returning the active server TLS certificate's NotAfter time.
+func (r *Registry) SetTLSCertExpiryFunc(fn func() time.Time) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.tlsCertExpiryFn = fn
+	r.mu.Unlock()
 }
 
 // IncInflight increments the active LLM request gauge and returns an idempotent decrement function.
@@ -115,12 +128,49 @@ func (r *Registry) ObserveRequest(endpoint, model, outcome string, statusCode in
 	k := reqKey{endpoint: ep, model: mdl, outcome: out, statusClass: sc}
 	if _, exists := r.requests[k]; exists || len(r.requests) < maxLabelCardinality {
 		r.requests[k]++
+	} else {
+		overflowKey := reqKey{endpoint: "other", model: "other", outcome: "overflow", statusClass: sc}
+		r.requests[overflowKey]++
 	}
 
 	h, ok := r.durations[ep]
 	if !ok {
 		h = &histBucketState{counts: make([]uint64, len(durationBuckets))}
 		r.durations[ep] = h
+	}
+	for i, ub := range durationBuckets {
+		if sec <= ub {
+			h.counts[i]++
+		}
+	}
+	h.sum += sec
+	h.total++
+}
+
+// ObserveUpstreamTTFB records upstream Time-To-First-Byte (response headers) latency by model.
+func (r *Registry) ObserveUpstreamTTFB(model string, ttfb time.Duration) {
+	if r == nil {
+		return
+	}
+	mdl := sanitizeLabel(model, "unknown")
+	sec := ttfb.Seconds()
+	if sec < 0 {
+		sec = 0
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	h, ok := r.upstreamTTFB[mdl]
+	if !ok {
+		if len(r.upstreamTTFB) >= maxLabelCardinality {
+			mdl = "other"
+			h, ok = r.upstreamTTFB[mdl]
+		}
+		if !ok {
+			h = &histBucketState{counts: make([]uint64, len(durationBuckets))}
+			r.upstreamTTFB[mdl] = h
+		}
 	}
 	for i, ub := range durationBuckets {
 		if sec <= ub {
@@ -221,6 +271,14 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 			total:  v.total,
 		}
 	}
+	ttfbSnap := make(map[string]histBucketState, len(r.upstreamTTFB))
+	for k, v := range r.upstreamTTFB {
+		ttfbSnap[k] = histBucketState{
+			counts: slices.Clone(v.counts),
+			sum:    v.sum,
+			total:  v.total,
+		}
+	}
 	tokSnap := make(map[tokenKey]uint64, len(r.tokens))
 	for k, v := range r.tokens {
 		tokSnap[k] = v
@@ -241,6 +299,7 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	for k, v := range r.guardrails {
 		grSnap[k] = v
 	}
+	tlsExpiryFn := r.tlsCertExpiryFn
 	r.mu.Unlock()
 
 	var b strings.Builder
@@ -248,6 +307,14 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	b.WriteString("# HELP foundry_proxy_inflight_requests Current number of in-flight LLM requests.\n")
 	b.WriteString("# TYPE foundry_proxy_inflight_requests gauge\n")
 	fmt.Fprintf(&b, "foundry_proxy_inflight_requests %d\n", r.inflight.Load())
+
+	if tlsExpiryFn != nil {
+		if exp := tlsExpiryFn(); !exp.IsZero() {
+			b.WriteString("# HELP foundry_proxy_tls_cert_expiry_timestamp_seconds Unix timestamp when the active server TLS certificate expires.\n")
+			b.WriteString("# TYPE foundry_proxy_tls_cert_expiry_timestamp_seconds gauge\n")
+			fmt.Fprintf(&b, "foundry_proxy_tls_cert_expiry_timestamp_seconds %d\n", exp.UTC().Unix())
+		}
+	}
 
 	if r.auditHealthyFn != nil {
 		healthy := 0
@@ -306,6 +373,26 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 			fmt.Fprintf(&b, "foundry_proxy_request_duration_seconds_bucket{endpoint=%q,le=\"+Inf\"} %d\n", ep, h.total)
 			fmt.Fprintf(&b, "foundry_proxy_request_duration_seconds_sum{endpoint=%q} %.6f\n", ep, h.sum)
 			fmt.Fprintf(&b, "foundry_proxy_request_duration_seconds_count{endpoint=%q} %d\n", ep, h.total)
+		}
+	}
+
+	if len(ttfbSnap) > 0 {
+		b.WriteString("# HELP foundry_proxy_upstream_ttfb_seconds Upstream time-to-first-byte (response headers) distribution in seconds by model.\n")
+		b.WriteString("# TYPE foundry_proxy_upstream_ttfb_seconds histogram\n")
+		models := make([]string, 0, len(ttfbSnap))
+		for m := range ttfbSnap {
+			models = append(models, m)
+		}
+		slices.Sort(models)
+		for _, m := range models {
+			h := ttfbSnap[m]
+			for i, ub := range durationBuckets {
+				fmt.Fprintf(&b, "foundry_proxy_upstream_ttfb_seconds_bucket{model=%q,le=%q} %d\n",
+					m, strconv.FormatFloat(ub, 'f', -1, 64), h.counts[i])
+			}
+			fmt.Fprintf(&b, "foundry_proxy_upstream_ttfb_seconds_bucket{model=%q,le=\"+Inf\"} %d\n", m, h.total)
+			fmt.Fprintf(&b, "foundry_proxy_upstream_ttfb_seconds_sum{model=%q} %.6f\n", m, h.sum)
+			fmt.Fprintf(&b, "foundry_proxy_upstream_ttfb_seconds_count{model=%q} %d\n", m, h.total)
 		}
 	}
 
@@ -416,6 +503,8 @@ func (r *Registry) HTTPHandler(expectedToken string, authFailureRPM int) http.Ha
 		}
 		if requireAuth {
 			if ipLim.IsLimited(req.RemoteAddr, authFailureRPM) {
+				retryAfter := ipLim.RetryAfterSeconds(req.RemoteAddr, authFailureRPM)
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 				w.Header().Set("Cache-Control", "no-store")
 				http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
 				return

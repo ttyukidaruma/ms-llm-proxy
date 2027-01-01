@@ -201,6 +201,8 @@ type AuditConfig struct {
 	QueueWaitTimeoutSec  int    `json:"queue_wait_timeout_sec"`
 	MinFreeBytes         uint64 `json:"min_free_bytes"`
 	MaxConsecutiveErrors int    `json:"max_consecutive_errors"`
+	EnableHashChain      bool   `json:"enable_hash_chain,omitempty"`
+	ChainHMACKeyEnv      string `json:"chain_hmac_key_env,omitempty"`
 }
 
 // OIDCConfig configures Entra ID OIDC login and self-service PAT management.
@@ -215,12 +217,16 @@ type OIDCConfig struct {
 	SessionMaxLifetimeMin        int      `json:"session_max_lifetime_min,omitempty"`
 	PATStorePath                 string   `json:"pat_store_path"`
 	PATMaxTTLDays                int      `json:"pat_max_ttl_days"`
+	MaxPATsPerUser               *int     `json:"max_pats_per_user,omitempty"`
 	DefaultRPMLimit              int      `json:"default_rpm_limit"`
 	DefaultTPMLimit              int      `json:"default_tpm_limit,omitempty"`
 	DefaultMaxConcurrentRequests int      `json:"default_max_concurrent_requests"`
 	DefaultAllowedModels         []string `json:"default_allowed_models"`
 	DefaultMonthlyBudgetUSD      *float64 `json:"default_monthly_budget_usd,omitempty"`
 	DefaultDailyBudgetUSD        *float64 `json:"default_daily_budget_usd,omitempty"`
+	AllowedTenantIDs             []string `json:"allowed_tenant_ids,omitempty"`
+	RequiredAMR                  []string `json:"required_amr,omitempty"`
+	RequiredACR                  []string `json:"required_acr,omitempty"`
 }
 
 // UserConfig defines a statically configured user and their keys/quotas.
@@ -634,6 +640,9 @@ func (c *Config) Validate() error {
 	if c.OIDC.SessionIdleTimeoutMin > c.OIDC.SessionMaxLifetimeMin {
 		errs = append(errs, fmt.Errorf("oidc.session_idle_timeout_min (%d) must be <= oidc.session_max_lifetime_min (%d)", c.OIDC.SessionIdleTimeoutMin, c.OIDC.SessionMaxLifetimeMin))
 	}
+	if c.OIDC.MaxPATsPerUser != nil && *c.OIDC.MaxPATsPerUser < 0 {
+		errs = append(errs, errors.New("oidc.max_pats_per_user must be >= 0"))
+	}
 
 	if c.OIDC.DefaultTPMLimit < 0 {
 		errs = append(errs, errors.New("oidc.default_tpm_limit must be >= 0"))
@@ -646,6 +655,21 @@ func (c *Config) Validate() error {
 	if c.OIDC.DefaultDailyBudgetUSD != nil {
 		if err := validateNonNegativeAmount(*c.OIDC.DefaultDailyBudgetUSD); err != nil {
 			errs = append(errs, fmt.Errorf("oidc.default_daily_budget_usd %w", err))
+		}
+	}
+	for i, tid := range c.OIDC.AllowedTenantIDs {
+		if strings.TrimSpace(tid) == "" {
+			errs = append(errs, fmt.Errorf("oidc.allowed_tenant_ids[%d] must not be empty", i))
+		}
+	}
+	for i, amr := range c.OIDC.RequiredAMR {
+		if strings.TrimSpace(amr) == "" {
+			errs = append(errs, fmt.Errorf("oidc.required_amr[%d] must not be empty", i))
+		}
+	}
+	for i, acr := range c.OIDC.RequiredACR {
+		if strings.TrimSpace(acr) == "" {
+			errs = append(errs, fmt.Errorf("oidc.required_acr[%d] must not be empty", i))
 		}
 	}
 
@@ -963,7 +987,9 @@ func isProtectedRequestParam(p string) bool {
 func isValidBuiltinGuardrail(name string) bool {
 	switch name {
 	case "private_key", "proxy_pat", "aws_access_key", "github_token",
-		"azure_connection_string", "openai_api_key", "email", "credit_card":
+		"azure_connection_string", "azure_sas_token", "openai_api_key",
+		"jwt", "slack_token", "google_api_key",
+		"email", "credit_card", "jp_my_number":
 		return true
 	default:
 		return false
@@ -1034,6 +1060,15 @@ func (c *Config) ResolveUserBudget(userID string, isOIDC bool) (monthlyUSD, dail
 		break
 	}
 	return monthlyUSD, dailyUSD
+}
+
+// EffectiveMaxPATsPerUser returns the maximum number of active PATs allowed per user.
+// Defaults to 20 when omitted; explicit 0 means unlimited.
+func (o *OIDCConfig) EffectiveMaxPATsPerUser() int {
+	if o == nil || o.MaxPATsPerUser == nil {
+		return 20
+	}
+	return *o.MaxPATsPerUser
 }
 
 // BudgetLocation returns the configured timezone location for budget period resets (default UTC).
