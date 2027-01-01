@@ -109,6 +109,8 @@ func TestCaptureReadCloserSkipsBufferingWhenPayloadCaptureDisabledForSSE(t *test
 		"text/event-stream",
 		0,
 		nil,
+		nil,
+		nil,
 		func(captured []byte, total int64, truncated bool, su Usage, hasSU bool) {
 			gotData = captured
 			gotTotal = total
@@ -403,6 +405,8 @@ func TestCaptureReadCloserResetsTruncatedWhenSSEDetectedLater(t *testing.T) {
 		false, // payload capture disabled
 		"",    // no Content-Type hint
 		0,
+		nil,
+		nil,
 		nil,
 		func(captured []byte, _ int64, truncated bool, su Usage, hasSU bool) {
 			gotData = captured
