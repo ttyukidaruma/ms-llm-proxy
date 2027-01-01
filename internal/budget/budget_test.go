@@ -285,3 +285,63 @@ func TestCrossInstanceResetPreservesOtherUsersAndReloadAdoptsReset(t *testing.T)
 		t.Fatalf("expected in-memory ledger retained after failed Reload, got %+v", bobSnapAfterErr)
 	}
 }
+
+func TestUnpersistedUsageRetainedAcrossLockReadWriteFailuresAndReconciled(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "budget.json")
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	tr, err := Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. Persist $1.00 successfully to disk.
+	if _, err := tr.Record("alice", now, time.UTC, 100, 0, 50, USDToNanoUSD(1.00)); err != nil {
+		t.Fatalf("initial Record: %v", err)
+	}
+
+	// 2. Simulate lock acquisition failure (replace lock file path with a directory).
+	lockPath := storePath + ".lock"
+	_ = os.Remove(lockPath)
+	if err := os.Mkdir(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snapLockFail, err := tr.Record("alice", now, time.UTC, 100, 0, 50, USDToNanoUSD(1.00))
+	if err == nil {
+		t.Fatal("expected error when lock file path is a directory")
+	}
+	if math.Abs(snapLockFail.MonthlySpentUSD-2.00) > 1e-9 {
+		t.Fatalf("expected in-memory snapshot $2.00 after lock failure, got %+v", snapLockFail)
+	}
+
+	// 3. Restore lock path; Reload must still preserve the unpersisted $1.00 on top of disk $1.00.
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Reload(); err != nil {
+		t.Fatalf("Reload after lock recovery: %v", err)
+	}
+	snapAfterReload := tr.GetSnapshot("alice", now, time.UTC, 100, 10)
+	if math.Abs(snapAfterReload.MonthlySpentUSD-2.00) > 1e-9 {
+		t.Fatalf("expected $2.00 preserved across Reload before disk reconciliation, got %+v", snapAfterReload)
+	}
+
+	// 4. Next successful Record of $1.00 must reconcile pending usage with disk -> total $3.00 persisted!
+	snapReconciled, err := tr.Record("alice", now, time.UTC, 100, 0, 50, USDToNanoUSD(1.00))
+	if err != nil {
+		t.Fatalf("Record after recovery: %v", err)
+	}
+	if math.Abs(snapReconciled.MonthlySpentUSD-3.00) > 1e-9 {
+		t.Fatalf("expected reconciled total $3.00, got %+v", snapReconciled)
+	}
+
+	// Re-open from disk to confirm $3.00 was persisted and not lost.
+	tr2, err := Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted := tr2.GetSnapshot("alice", now, time.UTC, 100, 10)
+	if math.Abs(persisted.MonthlySpentUSD-3.00) > 1e-9 {
+		t.Fatalf("expected $3.00 persisted on disk, got %+v", persisted)
+	}
+}

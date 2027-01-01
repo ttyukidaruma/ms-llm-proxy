@@ -71,13 +71,27 @@ type diskFormat struct {
 	Users   []UserUsage `json:"users"`
 }
 
+type pendingDelta struct {
+	userID           string
+	model            string
+	now              time.Time
+	loc              *time.Location
+	monthKey         string
+	dayKey           string
+	promptTokens     int64
+	cachedTokens     int64
+	completionTokens int64
+	costNanoUSD      int64
+}
+
 // Tracker tracks per-user monthly and daily LLM spending with optional atomic JSON persistence
 // and cross-process advisory file locking.
 type Tracker struct {
 	path string
 
-	mu    sync.RWMutex
-	users map[string]*UserUsage
+	mu      sync.RWMutex
+	users   map[string]*UserUsage
+	pending []pendingDelta
 }
 
 // Open initializes a Tracker. If path is empty, tracking is kept in memory only.
@@ -141,6 +155,7 @@ func (t *Tracker) Reload() error {
 		if !exists {
 			return nil
 		}
+		applyPendingDeltas(next, t.pending)
 		t.users = next
 		return nil
 	})
@@ -299,25 +314,65 @@ func (t *Tracker) RecordForModel(
 		return snap, nil
 	}
 
+	cur := pendingDelta{
+		userID:           userID,
+		model:            model,
+		now:              now,
+		loc:              loc,
+		monthKey:         monthKey,
+		dayKey:           dayKey,
+		promptTokens:     promptTokens,
+		cachedTokens:     cachedTokens,
+		completionTokens: completionTokens,
+		costNanoUSD:      costNanoUSD,
+	}
+
 	var snap Snapshot
+	callbackRan := false
 	err := filelock.WithExclusive(t.lockPath(), func() error {
+		callbackRan = true
 		next, exists, rErr := t.readDiskLocked()
 		if rErr != nil {
-			// Keep in-memory quota enforcement accurate even if disk read fails.
+			// Keep in-memory quota enforcement accurate and retain delta for disk reconciliation.
+			t.pending = append(t.pending, cur)
 			snap = applyUsageDelta(t.users, userID, model, now, loc, monthKey, dayKey, promptTokens, cachedTokens, completionTokens, costNanoUSD)
 			return rErr
 		}
 		if !exists {
-			next = cloneUsersMap(t.users)
+			if len(t.pending) == 0 {
+				next = cloneUsersMap(t.users)
+			} else {
+				next = make(map[string]*UserUsage)
+				applyPendingDeltas(next, t.pending)
+			}
+		} else {
+			applyPendingDeltas(next, t.pending)
 		}
 		snap = applyUsageDelta(next, userID, model, now, loc, monthKey, dayKey, promptTokens, cachedTokens, completionTokens, costNanoUSD)
 		t.users = next
-		return t.writeUsersLocked(next)
+		if wErr := t.writeUsersLocked(next); wErr != nil {
+			t.pending = append(t.pending, cur)
+			return wErr
+		}
+		t.pending = nil
+		return nil
 	})
 	if err != nil {
+		if !callbackRan {
+			// Lock acquisition itself failed before the callback ran: still retain usage in memory
+			// and queue it for reconciliation once storage/locking recovers.
+			t.pending = append(t.pending, cur)
+			snap = applyUsageDelta(t.users, userID, model, now, loc, monthKey, dayKey, promptTokens, cachedTokens, completionTokens, costNanoUSD)
+		}
 		return snap, err
 	}
 	return snap, nil
+}
+
+func applyPendingDeltas(users map[string]*UserUsage, deltas []pendingDelta) {
+	for _, d := range deltas {
+		applyUsageDelta(users, d.userID, d.model, d.now, d.loc, d.monthKey, d.dayKey, d.promptTokens, d.cachedTokens, d.completionTokens, d.costNanoUSD)
+	}
 }
 
 func applyUsageDelta(

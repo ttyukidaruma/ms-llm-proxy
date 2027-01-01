@@ -99,8 +99,19 @@ func (s *Store) SetExternalRevokeHook(fn func(Record)) {
 	s.mu.Unlock()
 }
 
+// ErrPATLimitExceeded is returned by CreateWithLimit when a user has already reached
+// the configured maximum number of active (non-revoked, non-expired) PATs.
+var ErrPATLimitExceeded = errors.New("patstore: active PAT limit exceeded")
+
 // Create persists a new PAT record atomically while coordinating with concurrent writers.
 func (s *Store) Create(rec Record) error {
+	return s.CreateWithLimit(rec, 0, time.Time{})
+}
+
+// CreateWithLimit atomically checks the active PAT limit for rec.UserID (when maxActive > 0)
+// and persists a new PAT record under both the in-process write lock and cross-process file lock.
+// If persistence fails, capacity is not consumed.
+func (s *Store) CreateWithLimit(rec Record, maxActive int, now time.Time) error {
 	if rec.KeyID == "" || rec.UserID == "" || rec.APIKeySHA256 == "" {
 		return errors.New("patstore.Create: key_id, user_id, and api_key_sha256 are required")
 	}
@@ -120,6 +131,17 @@ func (s *Store) Create(rec Record) error {
 			next = cloneRecordMap(s.byKeyID)
 		}
 		newlyRevoked = diffNewlyRevoked(s.byKeyID, next)
+		if maxActive > 0 {
+			ts := now.UTC()
+			if ts.IsZero() {
+				ts = time.Now().UTC()
+			}
+			if countActiveInMap(next, rec.UserID, ts) >= maxActive {
+				s.byKeyID = next
+				hook = s.onExternalRevoke
+				return ErrPATLimitExceeded
+			}
+		}
 		if _, dup := next[rec.KeyID]; dup {
 			return fmt.Errorf("patstore: duplicate key_id %q", rec.KeyID)
 		}
@@ -134,6 +156,9 @@ func (s *Store) Create(rec Record) error {
 	s.mu.Unlock()
 
 	if err != nil {
+		if errors.Is(err, ErrPATLimitExceeded) {
+			notifyExternalRevokes(hook, newlyRevoked)
+		}
 		return err
 	}
 	notifyExternalRevokes(hook, newlyRevoked)
@@ -192,6 +217,91 @@ func (s *Store) Revoke(userID, keyID string, now time.Time) (bool, error) {
 	}
 	notifyExternalRevokes(hook, newlyRevoked)
 	return revoked, nil
+}
+
+// RevokeAllByUser atomically revokes all active (non-revoked, non-expired) PATs owned by userID.
+// Returns the number of newly revoked PATs.
+func (s *Store) RevokeAllByUser(userID string, now time.Time) (int, error) {
+	ids, err := s.RevokeAllByUserWithIDs(userID, now)
+	return len(ids), err
+}
+
+// RevokeAllByUserWithIDs atomically revokes all active (non-revoked, non-expired) PATs owned by userID
+// under both the in-process write lock and cross-process file lock, returning the sorted list of
+// newly revoked key IDs for audit reconciliation.
+func (s *Store) RevokeAllByUserWithIDs(userID string, now time.Time) ([]string, error) {
+	var (
+		revokedIDs   []string
+		newlyRevoked []Record
+		hook         func(Record)
+	)
+
+	s.mu.Lock()
+	err := filelock.WithExclusive(s.lockPath(), func() error {
+		next, exists, rErr := s.readDiskLocked()
+		if rErr != nil {
+			return rErr
+		}
+		if !exists {
+			next = cloneRecordMap(s.byKeyID)
+		}
+		newlyRevoked = diffNewlyRevoked(s.byKeyID, next)
+
+		ts := now.UTC()
+		for keyID, rec := range next {
+			if rec.UserID != userID || rec.Revoked {
+				continue
+			}
+			if !rec.ExpiresAt.IsZero() && !ts.Before(rec.ExpiresAt) {
+				continue
+			}
+			rec.Revoked = true
+			t := ts
+			rec.RevokedAt = &t
+			next[keyID] = rec
+			revokedIDs = append(revokedIDs, keyID)
+		}
+		if len(revokedIDs) == 0 {
+			s.byKeyID = next
+			hook = s.onExternalRevoke
+			return nil
+		}
+		if wErr := s.writeRecordsLocked(next); wErr != nil {
+			return wErr
+		}
+		s.byKeyID = next
+		hook = s.onExternalRevoke
+		return nil
+	})
+	s.mu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
+	notifyExternalRevokes(hook, newlyRevoked)
+	slices.Sort(revokedIDs)
+	return revokedIDs, nil
+}
+
+// CountActiveByUser returns the number of non-revoked, non-expired PATs owned by userID at time now.
+func (s *Store) CountActiveByUser(userID string, now time.Time) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return countActiveInMap(s.byKeyID, userID, now.UTC())
+}
+
+func countActiveInMap(records map[string]Record, userID string, ts time.Time) int {
+	count := 0
+	for _, rec := range records {
+		if rec.UserID != userID || rec.Revoked {
+			continue
+		}
+		if !rec.ExpiresAt.IsZero() && !ts.Before(rec.ExpiresAt) {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 // LookupByKeyID returns the PAT record for keyID if present.

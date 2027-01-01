@@ -68,26 +68,8 @@ func verifyRuntimeReadiness(cfg *config.Config) error {
 			errs = append(errs, fmt.Errorf("foundry root CA: %w", err))
 		}
 	}
-	if cfg.Foundry.Auth.Mode == config.FoundryAuthModeAPIKey {
-		if _, err := config.LoadSecret(cfg.Foundry.Auth.APIKeyEnv); err != nil {
-			errs = append(errs, fmt.Errorf("foundry API key: %w", err))
-		}
-	}
-	if cfg.OIDC.Enabled {
-		if _, err := config.LoadSecret(cfg.OIDC.ClientSecretEnv); err != nil {
-			errs = append(errs, fmt.Errorf("oidc client secret: %w", err))
-		}
-		sessKey, err := config.LoadSecret(cfg.OIDC.SessionKeyEnv)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("oidc session key: %w", err))
-		} else if len(sessKey) < 32 {
-			errs = append(errs, fmt.Errorf("oidc session key (%s) must be at least 32 characters", cfg.OIDC.SessionKeyEnv))
-		}
-	}
-	if cfg.Metrics.Enabled && strings.TrimSpace(cfg.Metrics.AuthTokenEnv) != "" {
-		if _, err := config.LoadSecret(cfg.Metrics.AuthTokenEnv); err != nil {
-			errs = append(errs, fmt.Errorf("metrics auth token: %w", err))
-		}
+	if err := validateRuntimeSecrets(cfg); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

@@ -31,7 +31,8 @@ USER nonroot:nonroot
 #   FOUNDRY_PROXY_HEALTHCHECK_SERVER_NAME (optional TLS ServerName for cert verification)
 #   FOUNDRY_PROXY_HEALTHCHECK_CLIENT_CERT (optional mTLS client cert PEM)
 #   FOUNDRY_PROXY_HEALTHCHECK_CLIENT_KEY  (optional mTLS client key PEM)
-#   FOUNDRY_PROXY_HEALTHCHECK_TIMEOUT     (default: 5s)
+#   FOUNDRY_PROXY_HEALTHCHECK_TIMEOUT     (default: 5s; if raised above 5s, also override
+#                                          Docker's HEALTHCHECK --timeout / compose healthcheck.timeout)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/foundry-proxy", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/foundry-proxy"]
