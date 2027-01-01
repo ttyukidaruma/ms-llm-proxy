@@ -80,14 +80,35 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// ErrPATLimitExceeded is returned by CreateWithLimit when a user has already reached
+// the configured maximum number of active (non-revoked, non-expired) PATs.
+var ErrPATLimitExceeded = errors.New("patstore: active PAT limit exceeded")
+
 // Create persists a new PAT record atomically.
 func (s *Store) Create(rec Record) error {
+	return s.CreateWithLimit(rec, 0, time.Time{})
+}
+
+// CreateWithLimit atomically checks the active PAT limit for rec.UserID (when maxActive > 0)
+// and persists a new PAT record under the same write lock.
+// If persistence fails, the record is rolled back and capacity is not consumed.
+func (s *Store) CreateWithLimit(rec Record, maxActive int, now time.Time) error {
 	if rec.KeyID == "" || rec.UserID == "" || rec.APIKeySHA256 == "" {
 		return errors.New("patstore.Create: key_id, user_id, and api_key_sha256 are required")
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if maxActive > 0 {
+		ts := now.UTC()
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		if s.countActiveLocked(rec.UserID, ts) >= maxActive {
+			return ErrPATLimitExceeded
+		}
+	}
 
 	if _, exists := s.byKeyID[rec.KeyID]; exists {
 		return fmt.Errorf("patstore: duplicate key_id %q", rec.KeyID)
@@ -123,6 +144,72 @@ func (s *Store) Revoke(userID, keyID string, now time.Time) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// RevokeAllByUser atomically revokes all active (non-revoked, non-expired) PATs owned by userID.
+// Returns the number of newly revoked PATs.
+func (s *Store) RevokeAllByUser(userID string, now time.Time) (int, error) {
+	ids, err := s.RevokeAllByUserWithIDs(userID, now)
+	return len(ids), err
+}
+
+// RevokeAllByUserWithIDs atomically revokes all active (non-revoked, non-expired) PATs owned by userID
+// and returns the sorted list of newly revoked key IDs for audit reconciliation.
+func (s *Store) RevokeAllByUserWithIDs(userID string, now time.Time) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ts := now.UTC()
+	prevs := make(map[string]Record)
+	for keyID, rec := range s.byKeyID {
+		if rec.UserID != userID || rec.Revoked {
+			continue
+		}
+		if !rec.ExpiresAt.IsZero() && !ts.Before(rec.ExpiresAt) {
+			continue
+		}
+		prevs[keyID] = rec
+		rec.Revoked = true
+		t := ts
+		rec.RevokedAt = &t
+		s.byKeyID[keyID] = rec
+	}
+	if len(prevs) == 0 {
+		return nil, nil
+	}
+	if err := s.saveLocked(); err != nil {
+		for keyID, prev := range prevs {
+			s.byKeyID[keyID] = prev
+		}
+		return nil, err
+	}
+	revokedIDs := make([]string, 0, len(prevs))
+	for keyID := range prevs {
+		revokedIDs = append(revokedIDs, keyID)
+	}
+	slices.Sort(revokedIDs)
+	return revokedIDs, nil
+}
+
+// CountActiveByUser returns the number of non-revoked, non-expired PATs owned by userID at time now.
+func (s *Store) CountActiveByUser(userID string, now time.Time) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.countActiveLocked(userID, now.UTC())
+}
+
+func (s *Store) countActiveLocked(userID string, ts time.Time) int {
+	count := 0
+	for _, rec := range s.byKeyID {
+		if rec.UserID != userID || rec.Revoked {
+			continue
+		}
+		if !rec.ExpiresAt.IsZero() && !ts.Before(rec.ExpiresAt) {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 // LookupByKeyID returns the PAT record for keyID if present.
