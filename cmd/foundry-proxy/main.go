@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -49,6 +50,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runKeygen(args[1:], stdout, stderr)
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
+	case "audit-verify":
+		return runAuditVerify(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
@@ -61,14 +64,129 @@ func run(args []string, stdout, stderr io.Writer) error {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  foundry-proxy serve --config <config.json>")
-	fmt.Fprintln(w, "  foundry-proxy validate --config <config.json>")
+	fmt.Fprintln(w, "  foundry-proxy validate --config <config.json> [--check-secrets]")
 	fmt.Fprintln(w, "  foundry-proxy keygen --user <user_id> --days <valid_days>")
+	fmt.Fprintln(w, "  foundry-proxy audit-verify --log <layer1.jsonl|-> [--spool-dir <dir>] [--check-orphans] [--verify-chain] [--allow-chain-restart] [--chain-hmac-key-env <ENV>[,<ENV>...]] [--json]")
+}
+
+type envListFlag []string
+
+func (f *envListFlag) String() string {
+	return strings.Join(*f, ",")
+}
+
+func (f *envListFlag) Set(val string) error {
+	parts := strings.Split(val, ",")
+	for _, p := range parts {
+		name := strings.TrimSpace(p)
+		if name == "" {
+			return errors.New("chain-hmac-key-env must not contain empty credential names")
+		}
+		*f = append(*f, name)
+	}
+	return nil
+}
+
+func runAuditVerify(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("audit-verify", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	logPath := fs.String("log", "-", "Path to Layer 1 JSONL audit log file (or '-' for stdin; single process run by default unless --allow-chain-restart is set)")
+	spoolDir := fs.String("spool-dir", "", "Path to Layer 2 payload spool directory for SHA-256 and gzip verification")
+	checkOrphans := fs.Bool("check-orphans", false, "Report .json.gz spool files not referenced by the supplied Layer 1 log (requires --spool-dir; provide complete log scope for shared spools)")
+	verifyChain := fs.Bool("verify-chain", false, "Verify Layer 1 cryptographic hash/HMAC chain continuity (fails on empty logs; requires chained entries throughout the input)")
+	allowChainRestart := fs.Bool("allow-chain-restart", false, "Allow verified chain session restarts across process boundaries when --verify-chain is enabled")
+	var chainKeyEnvs envListFlag
+	fs.Var(&chainKeyEnvs, "chain-hmac-key-env", "Secret env/credential name for HMAC-SHA256 Layer 1 chain verification; repeatable or comma-separated for key rotation across sessions (requires --verify-chain)")
+	jsonOut := fs.Bool("json", false, "Output verification report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *checkOrphans && strings.TrimSpace(*spoolDir) == "" {
+		return errors.New("--spool-dir is required when --check-orphans is set")
+	}
+	if !*verifyChain && len(chainKeyEnvs) > 0 {
+		return errors.New("--verify-chain is required when --chain-hmac-key-env is set")
+	}
+	if !*verifyChain && *allowChainRestart {
+		return errors.New("--verify-chain is required when --allow-chain-restart is set")
+	}
+
+	var hmacKeys [][]byte
+	for _, envName := range chainKeyEnvs {
+		secret, err := config.LoadSecret(envName)
+		if err != nil {
+			return fmt.Errorf("load chain HMAC key (%s): %w", envName, err)
+		}
+		hmacKeys = append(hmacKeys, []byte(secret))
+	}
+
+	var reader io.Reader
+	if *logPath == "-" {
+		reader = os.Stdin
+	} else {
+		f, err := os.Open(*logPath)
+		if err != nil {
+			return fmt.Errorf("open audit log %q: %w", *logPath, err)
+		}
+		defer func() { _ = f.Close() }()
+		reader = f
+	}
+
+	report, err := audit.Verify(reader, audit.VerifyOptions{
+		SpoolDir:            *spoolDir,
+		CheckOrphans:        *checkOrphans,
+		VerifyChain:         *verifyChain,
+		AllowSessionRestart: *allowChainRestart,
+		ChainHMACKeys:       hmacKeys,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return fmt.Errorf("write JSON verification report: %w", err)
+		}
+	} else {
+		if _, err := fmt.Fprintf(stdout, "audit-verify: lines=%d data_plane=%d control=%d verified_payloads=%d verified_chain=%d sessions=%d issues=%d orphans=%d\n",
+			report.TotalLines,
+			report.DataPlaneEvents,
+			report.ControlEvents,
+			report.VerifiedPayloads,
+			report.VerifiedChainEntries,
+			report.ChainSessions,
+			len(report.Issues),
+			len(report.OrphanFiles),
+		); err != nil {
+			return fmt.Errorf("write verification summary: %w", err)
+		}
+		for _, iss := range report.Issues {
+			if _, err := fmt.Fprintf(stdout, "  [ISSUE] line=%d category=%s req=%s file=%s: %s\n",
+				iss.Line, iss.Category, iss.RequestID, iss.File, iss.Message); err != nil {
+				return fmt.Errorf("write verification issue: %w", err)
+			}
+		}
+		for _, orph := range report.OrphanFiles {
+			if _, err := fmt.Fprintf(stdout, "  [ORPHAN] %s\n", orph); err != nil {
+				return fmt.Errorf("write verification orphan: %w", err)
+			}
+		}
+	}
+
+	if !report.OK() {
+		return fmt.Errorf("audit verification failed: %d issue(s), %d orphan file(s)", len(report.Issues), len(report.OrphanFiles))
+	}
+	return nil
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "config.json", "Path to JSON configuration file")
+	checkSecrets := fs.Bool("check-secrets", false, "Also verify that configured runtime secrets (e.g. Foundry API key, OIDC secrets, audit HMAC key) are loadable and valid")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -76,7 +194,12 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "config valid: listen_addr=%s tls=%v models=%d users=%d router_strategy=%s guardrails=%v metrics=%v\n",
+	if *checkSecrets {
+		if err := validateRuntimeSecrets(cfg); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(stdout, "config valid: listen_addr=%s tls=%v models=%d users=%d router_strategy=%s guardrails=%v metrics=%v hash_chain=%v\n",
 		cfg.Server.ListenAddr,
 		cfg.Server.TLS.Enabled,
 		len(cfg.Foundry.ModelMappings),
@@ -84,8 +207,41 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 		cfg.Router.Strategy,
 		cfg.Guardrails.Enabled,
 		cfg.Metrics.Enabled,
+		cfg.Audit.EnableHashChain,
 	)
 	return nil
+}
+
+func validateRuntimeSecrets(cfg *config.Config) error {
+	var errs []error
+	if cfg.Foundry.Auth.Mode == config.FoundryAuthModeAPIKey {
+		for _, envName := range cfg.AllAPIKeyEnvs() {
+			if _, err := config.LoadSecret(envName); err != nil {
+				errs = append(errs, fmt.Errorf("foundry api key (%s): %w", envName, err))
+			}
+		}
+	}
+	if cfg.Audit.EnableHashChain && strings.TrimSpace(cfg.Audit.ChainHMACKeyEnv) != "" {
+		if _, err := audit.LoadChainHMACKey(cfg.Audit.ChainHMACKeyEnv); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if cfg.Metrics.Enabled {
+		if tokenEnv := strings.TrimSpace(cfg.Metrics.AuthTokenEnv); tokenEnv != "" {
+			if _, err := config.LoadSecret(tokenEnv); err != nil {
+				errs = append(errs, fmt.Errorf("metrics auth token (%s): %w", tokenEnv, err))
+			}
+		}
+	}
+	if cfg.OIDC.Enabled {
+		if _, err := config.LoadSecret(cfg.OIDC.ClientSecretEnv); err != nil {
+			errs = append(errs, fmt.Errorf("oidc client secret (%s): %w", cfg.OIDC.ClientSecretEnv, err))
+		}
+		if sessionSecret, err := config.LoadSecret(cfg.OIDC.SessionKeyEnv); err != nil || len(sessionSecret) < 32 {
+			errs = append(errs, fmt.Errorf("oidc session key (%s) must be set and at least 32 characters", cfg.OIDC.SessionKeyEnv))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func runKeygen(args []string, stdout, stderr io.Writer) error {
@@ -184,11 +340,11 @@ func runServe(args []string, stdout io.Writer) error {
 	var metricsAuthToken string
 	if cfg.Metrics.Enabled {
 		metricsReg = metrics.NewRegistry(auditLogger.IsHealthy, auditLogger.DroppedCount)
-		if cfg.Metrics.AuthTokenEnv != "" {
-			metricsAuthToken, err = config.LoadSecret(cfg.Metrics.AuthTokenEnv)
+		if tokenEnv := strings.TrimSpace(cfg.Metrics.AuthTokenEnv); tokenEnv != "" {
+			metricsAuthToken, err = config.LoadSecret(tokenEnv)
 			if err != nil {
 				_ = auditLogger.Shutdown(context.Background())
-				return fmt.Errorf("load metrics auth token (%s): %w", cfg.Metrics.AuthTokenEnv, err)
+				return fmt.Errorf("load metrics auth token (%s): %w", tokenEnv, err)
 			}
 		}
 	}
@@ -399,11 +555,30 @@ func reloadAll(configPath string, holder *config.Holder, certReloader *tlsutil.C
 			}
 		}
 		if keysOK {
-			holder.Store(newCfg)
-			if commitKeys != nil {
-				commitKeys()
+			activeAudit := auditLogger.Config()
+			if changedAuditFields := diffAuditConfig(activeAudit, newCfg.Audit); len(changedAuditFields) > 0 {
+				effectiveCfg := *newCfg
+				effectiveCfg.Audit = activeAudit
+				holder.Store(&effectiveCfg)
+				if commitKeys != nil {
+					commitKeys()
+				}
+				auditLogger.LogControl(
+					slog.LevelWarn,
+					"config_reload",
+					"system",
+					"",
+					"partial",
+					fmt.Sprintf("applied reloadable config (users=%d models=%d); audit settings unchanged (%s) and require a process restart",
+						len(effectiveCfg.Users), len(effectiveCfg.Foundry.ModelMappings), strings.Join(changedAuditFields, ",")),
+				)
+			} else {
+				holder.Store(newCfg)
+				if commitKeys != nil {
+					commitKeys()
+				}
+				auditLogger.LogControl(slog.LevelInfo, "config_reload", "system", "", "success", fmt.Sprintf("users=%d models=%d", len(newCfg.Users), len(newCfg.Foundry.ModelMappings)))
 			}
-			auditLogger.LogControl(slog.LevelInfo, "config_reload", "system", "", "success", fmt.Sprintf("users=%d models=%d", len(newCfg.Users), len(newCfg.Foundry.ModelMappings)))
 			if reloadedKeys {
 				auditLogger.LogControl(slog.LevelInfo, "foundry_auth_reload", "system", "", "success", fmt.Sprintf("keys=%d", keyCount))
 			}
@@ -417,4 +592,42 @@ func reloadAll(configPath string, holder *config.Holder, certReloader *tlsutil.C
 			auditLogger.LogControl(slog.LevelInfo, "tls_reload", "system", "", "success", "")
 		}
 	}
+}
+
+func diffAuditConfig(active, next config.AuditConfig) []string {
+	var changed []string
+	if active.EnablePayloadCapture != next.EnablePayloadCapture {
+		changed = append(changed, "enable_payload_capture")
+	}
+	if active.PayloadSpoolDir != next.PayloadSpoolDir {
+		changed = append(changed, "payload_spool_dir")
+	}
+	if active.AsyncQueueSize != next.AsyncQueueSize {
+		changed = append(changed, "async_queue_size")
+	}
+	if active.WorkerCount != next.WorkerCount {
+		changed = append(changed, "worker_count")
+	}
+	if active.FailureMode != next.FailureMode {
+		changed = append(changed, "failure_mode")
+	}
+	if active.QueueWaitTimeoutSec != next.QueueWaitTimeoutSec {
+		changed = append(changed, "queue_wait_timeout_sec")
+	}
+	if active.MinFreeBytes != next.MinFreeBytes {
+		changed = append(changed, "min_free_bytes")
+	}
+	if active.MaxConsecutiveErrors != next.MaxConsecutiveErrors {
+		changed = append(changed, "max_consecutive_errors")
+	}
+	if active.EnableHashChain != next.EnableHashChain {
+		changed = append(changed, "enable_hash_chain")
+	}
+	if active.ChainHMACKeyEnv != next.ChainHMACKeyEnv {
+		changed = append(changed, "chain_hmac_key_env")
+	}
+	if len(changed) == 0 && active != next {
+		changed = append(changed, "audit")
+	}
+	return changed
 }

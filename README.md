@@ -58,9 +58,11 @@ Foundry プロジェクトエンドポイント（`https://<resource>.services.a
 ```
 
 ### 2. 設定ファイルの準備・事前検証
-`config.example.json` をコピーし、TLS 証明書・Foundry エンドポイント・モデルマッピング・スプール先・ユーザ設定を編集し、`validate` サブコマンドで検証します。
+`config.example.json` をコピーし、TLS 証明書・Foundry エンドポイント・モデルマッピング・スプール先・ユーザ設定を編集し、`validate` サブコマンドで検証します（起動・再起動前のサービス環境プリフライトでは `--check-secrets` を付与すると、Foundry API キー・OIDC シークレット・監査 HMAC チェーン鍵等の読み込み・鍵長も事前検証できます）。
 ```bash
 ./foundry-proxy validate --config config.json
+# サービス環境での起動前プリフライト（必須シークレット検証含む）
+./foundry-proxy validate --config config.json --check-secrets
 ```
 
 ### 3. 起動
