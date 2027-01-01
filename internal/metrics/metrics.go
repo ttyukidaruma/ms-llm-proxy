@@ -117,6 +117,9 @@ func (r *Registry) ObserveRequest(endpoint, model, outcome string, statusCode in
 	k := reqKey{endpoint: ep, model: mdl, outcome: out, statusClass: sc}
 	if _, exists := r.requests[k]; exists || len(r.requests) < maxLabelCardinality {
 		r.requests[k]++
+	} else {
+		overflowKey := reqKey{endpoint: "other", model: "other", outcome: "overflow", statusClass: sc}
+		r.requests[overflowKey]++
 	}
 
 	h, ok := r.durations[ep]
@@ -150,10 +153,13 @@ func (r *Registry) ObserveUpstreamTTFB(model string, ttfb time.Duration) {
 	h, ok := r.upstreamTTFB[mdl]
 	if !ok {
 		if len(r.upstreamTTFB) >= maxLabelCardinality {
-			return
+			mdl = "other"
+			h, ok = r.upstreamTTFB[mdl]
 		}
-		h = &histBucketState{counts: make([]uint64, len(durationBuckets))}
-		r.upstreamTTFB[mdl] = h
+		if !ok {
+			h = &histBucketState{counts: make([]uint64, len(durationBuckets))}
+			r.upstreamTTFB[mdl] = h
+		}
 	}
 	for i, ub := range durationBuckets {
 		if sec <= ub {

@@ -290,13 +290,13 @@ func (h *Handler) handleGetModel(w http.ResponseWriter, r *http.Request) {
 	allowed := principal.AllowsModel(model) || (exists && principal.AllowsModel(canonical))
 	if !allowed {
 		h.logReject(now, realStart, reqID, principal.UserID, principal.KeyID, r, model, "", "", http.StatusForbidden, "forbidden", "model not allowed")
-		h.metrics.ObserveRequest(r.URL.Path, model, "forbidden", http.StatusForbidden, time.Since(realStart))
+		h.metrics.ObserveRequest(r.URL.Path, "", "forbidden", http.StatusForbidden, time.Since(realStart))
 		writeOpenAIError(w, http.StatusForbidden, "permission_error", "Model is not permitted for this user.")
 		return
 	}
 	if !exists {
 		h.logReject(now, realStart, reqID, principal.UserID, principal.KeyID, r, model, "", "", http.StatusNotFound, "model_not_found", "model not mapped")
-		h.metrics.ObserveRequest(r.URL.Path, model, "model_not_found", http.StatusNotFound, time.Since(realStart))
+		h.metrics.ObserveRequest(r.URL.Path, "", "model_not_found", http.StatusNotFound, time.Since(realStart))
 		writeOpenAIError(w, http.StatusNotFound, "invalid_request_error", "Requested model is not configured.")
 		return
 	}
@@ -576,8 +576,12 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		attemptedFallbacks int
 		fallbackFromModel  string
 	)
-	targetAttempts := make(map[string]int, len(plan))
-	targetRetryAfter := make(map[string]time.Duration, len(plan))
+	type retryTargetKey struct {
+		model    string
+		targetID string
+	}
+	targetAttempts := make(map[retryTargetKey]int, len(plan))
+	targetRetryAfter := make(map[retryTargetKey]time.Duration, len(plan))
 
 	cooldownDur := time.Duration(cfg.Router.CooldownSec) * time.Second
 	trackCooldown := len(plan) > 1 || hasFailoverConfig(cfg, canonicalModel)
@@ -586,6 +590,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		cand := plan[attempt%len(plan)]
 		route := cand.Route
 		servedRoute = route
+		retryKey := retryTargetKey{model: route.CanonicalModel, targetID: route.TargetID}
 
 		if attempt > 0 {
 			if cand.IsFallback && route.CanonicalModel != canonicalModel {
@@ -597,11 +602,11 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 				attemptedRetries++
 			}
 
-			// When revisiting any previously attempted target (including after cycling through
-			// multiple targets), apply bounded exponential backoff respecting its Retry-After.
+			// When revisiting any previously attempted model+target pair (including after cycling
+			// through multiple targets), apply bounded exponential backoff respecting its Retry-After.
 			// When failing over to a distinct untried healthy target/region/fallback, fail over immediately.
-			if prevCount := targetAttempts[route.TargetID]; prevCount > 0 {
-				delay := router.ComputeBackoff(prevCount-1, cfg.Router.RetryBackoffMS, cfg.Router.MaxRetryBackoffMS, targetRetryAfter[route.TargetID])
+			if prevCount := targetAttempts[retryKey]; prevCount > 0 {
+				delay := router.ComputeBackoff(prevCount-1, cfg.Router.RetryBackoffMS, cfg.Router.MaxRetryBackoffMS, targetRetryAfter[retryKey])
 				if !sleepWithContext(proxyCtx, delay) {
 					aborted = true
 					finalStatus = 499
@@ -609,8 +614,8 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		targetAttempts[route.TargetID]++
-		targetRetryAfter[route.TargetID] = 0
+		targetAttempts[retryKey]++
+		targetRetryAfter[retryKey] = 0
 
 		targetURL, transformedBody, err := buildUpstreamRequest(route, r.URL, bodyMap, baseForwardBody)
 		if err != nil {
@@ -667,11 +672,12 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Failed to reach Microsoft Foundry upstream.")
 			break
 		}
+		attemptTTFB := time.Since(attemptStart)
 
 		isRetryable := router.IsRetryableStatus(resp.StatusCode)
 		if isRetryable {
 			ra := router.ParseRetryAfter(resp.Header.Get("Retry-After"), h.nowFn().UTC())
-			targetRetryAfter[route.TargetID] = ra
+			targetRetryAfter[retryKey] = ra
 			if trackCooldown {
 				if entered, until := h.router.RecordFailure(route.TargetID, cfg.Router.AllowedFails, cooldownDur, ra); entered {
 					h.auditLogger.LogControl(slog.LevelWarn, "deployment_cooldown", "system", "", "entered",
@@ -691,7 +697,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		upstreamTTFB = time.Since(attemptStart)
+		upstreamTTFB = attemptTTFB
 		hasUpstreamTTFB = true
 		h.metrics.ObserveUpstreamTTFB(route.CanonicalModel, upstreamTTFB)
 
@@ -716,11 +722,17 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 			capturedData []byte
 			totalBytes   int64
 			truncated    bool
+			streamCause  atomic.Int32
 		)
+		stopClientWatch := context.AfterFunc(r.Context(), func() {
+			streamCause.CompareAndSwap(streamEndNone, streamEndClientAborted)
+		})
 		capRC := newCaptureReadCloser(
 			resp.Body,
 			cfg.Server.MaxResponseCaptureBytes,
 			streamIdleTimeout,
+			r.Context(),
+			&streamCause,
 			cancelProxy,
 			func(data []byte, total int64, trunc bool) {
 				capMu.Lock()
@@ -733,6 +745,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 
 		writeErr := streamResponseWithFlush(w, capRC)
 		_ = capRC.Close()
+		stopClientWatch()
 		releaseInflight()
 
 		capMu.Lock()
@@ -741,14 +754,19 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		finalTruncated = truncated
 		capMu.Unlock()
 
-		if capRC.TimedOut() && r.Context().Err() == nil {
+		switch streamCause.Load() {
+		case streamEndIdleTimeout:
 			streamTimedOut = true
 			aborted = true
 			if finalErr == "" {
 				finalErr = "upstream stream idle timeout exceeded"
 			}
-		} else if writeErr != nil || r.Context().Err() != nil {
+		case streamEndClientAborted:
 			aborted = true
+		default:
+			if writeErr != nil || r.Context().Err() != nil {
+				aborted = true
+			}
 		}
 		break
 	}
@@ -1183,10 +1201,18 @@ func (h *Handler) logReject(
 	})
 }
 
+const (
+	streamEndNone int32 = iota
+	streamEndClientAborted
+	streamEndIdleTimeout
+)
+
 type captureReadCloser struct {
 	rc          io.ReadCloser
 	maxCapture  int64
 	idleTimeout time.Duration
+	clientCtx   context.Context
+	cause       *atomic.Int32
 	cancelFn    context.CancelFunc
 	onClose     func(captured []byte, total int64, truncated bool)
 
@@ -1203,37 +1229,68 @@ func newCaptureReadCloser(
 	rc io.ReadCloser,
 	maxCapture int64,
 	idleTimeout time.Duration,
+	clientCtx context.Context,
+	cause *atomic.Int32,
 	cancelFn context.CancelFunc,
 	onClose func(captured []byte, total int64, truncated bool),
 ) *captureReadCloser {
-	c := &captureReadCloser{
+	if cause == nil {
+		cause = &atomic.Int32{}
+	}
+	return &captureReadCloser{
 		rc:          rc,
 		maxCapture:  maxCapture,
 		idleTimeout: idleTimeout,
+		clientCtx:   clientCtx,
+		cause:       cause,
 		cancelFn:    cancelFn,
 		onClose:     onClose,
 	}
-	if idleTimeout > 0 && cancelFn != nil {
-		c.timer = time.AfterFunc(idleTimeout, func() {
-			c.timedOut.Store(true)
-			cancelFn()
-		})
-	}
-	return c
 }
 
-// TimedOut reports whether the upstream stream idle timer fired and canceled the stream.
+// TimedOut reports whether the upstream stream idle timer fired first and canceled the stream.
 func (c *captureReadCloser) TimedOut() bool {
 	return c != nil && c.timedOut.Load()
 }
 
+func (c *captureReadCloser) armReadTimer() *time.Timer {
+	if c.idleTimeout <= 0 || c.cancelFn == nil {
+		return nil
+	}
+	timer := time.AfterFunc(c.idleTimeout, func() {
+		if c.clientCtx != nil && c.clientCtx.Err() != nil {
+			c.cause.CompareAndSwap(streamEndNone, streamEndClientAborted)
+			return
+		}
+		if c.cause.CompareAndSwap(streamEndNone, streamEndIdleTimeout) {
+			c.timedOut.Store(true)
+			c.cancelFn()
+		}
+	})
+	c.mu.Lock()
+	c.timer = timer
+	c.mu.Unlock()
+	return timer
+}
+
+func (c *captureReadCloser) disarmReadTimer(timer *time.Timer) {
+	if timer == nil {
+		return
+	}
+	timer.Stop()
+	c.mu.Lock()
+	if c.timer == timer {
+		c.timer = nil
+	}
+	c.mu.Unlock()
+}
+
 func (c *captureReadCloser) Read(p []byte) (int, error) {
+	timer := c.armReadTimer()
 	n, err := c.rc.Read(p)
+	c.disarmReadTimer(timer)
 	if n > 0 {
 		c.mu.Lock()
-		if c.timer != nil {
-			c.timer.Reset(c.idleTimeout)
-		}
 		c.total += int64(n)
 		if c.maxCapture <= 0 {
 			c.buf.Write(p[:n])

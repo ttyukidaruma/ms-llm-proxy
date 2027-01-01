@@ -115,3 +115,22 @@ func TestMetricsHTTPHandlerAuthAndBruteForceASVS(t *testing.T) {
 		t.Fatalf("unexpected metrics body: %s", recOK.Body.String())
 	}
 }
+
+func TestRegistryCardinalityOverflowAggregation(t *testing.T) {
+	reg := NewRegistry(func() bool { return true }, func() int64 { return 0 })
+	for i := 0; i < maxLabelCardinality+5; i++ {
+		mdl := "model-" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26)%10)) + "-" + string(rune('0'+(i/260)%10))
+		reg.ObserveRequest("/v1/chat/completions", mdl, "ok", 200, 10*time.Millisecond)
+		reg.ObserveUpstreamTTFB(mdl, 10*time.Millisecond)
+	}
+
+	var buf bytes.Buffer
+	reg.WritePrometheus(&buf)
+	out := buf.String()
+	if !strings.Contains(out, `foundry_proxy_requests_total{endpoint="other",model="other",outcome="overflow",status_class="2xx"} 5`) {
+		t.Fatalf("expected overflow aggregation counter = 5, got:\n%s", out)
+	}
+	if !strings.Contains(out, `foundry_proxy_upstream_ttfb_seconds_count{model="other"} 5`) {
+		t.Fatalf("expected upstream TTFB overflow histogram count = 5, got:\n%s", out)
+	}
+}

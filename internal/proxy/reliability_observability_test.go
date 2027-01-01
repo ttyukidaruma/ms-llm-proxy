@@ -356,4 +356,236 @@ func TestReadEndpointMetricsAndRejectLatencyWithFixedClock(t *testing.T) {
 			t.Fatalf("expected prometheus output to contain %q, got:\n%s", want, out)
 		}
 	}
+
+	// 3. Unknown / forbidden model lookup must NOT echo untrusted model text into Prometheus labels.
+	reqUnknown := httptest.NewRequest(http.MethodGet, "/v1/models/pii-user-secret-model", nil)
+	reqUnknown.Header.Set("Authorization", "Bearer "+token)
+	recUnknown := httptest.NewRecorder()
+	mux.ServeHTTP(recUnknown, reqUnknown)
+	if recUnknown.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unpermitted unknown model, got %d", recUnknown.Code)
+	}
+
+	prom.Reset()
+	reg.WritePrometheus(&prom)
+	if strings.Contains(prom.String(), "pii-user-secret-model") {
+		t.Fatalf("untrusted model lookup text leaked into Prometheus labels:\n%s", prom.String())
+	}
+	if !strings.Contains(prom.String(), `foundry_proxy_requests_total{endpoint="/v1/models/{model}",model="unknown",outcome="forbidden",status_class="4xx"} 1`) {
+		t.Fatalf("expected bounded unknown model label for forbidden lookup:\n%s", prom.String())
+	}
+}
+
+type slowResponseWriter struct {
+	*httptest.ResponseRecorder
+	delay time.Duration
+}
+
+func (s *slowResponseWriter) Write(p []byte) (int, error) {
+	time.Sleep(s.delay)
+	return s.ResponseRecorder.Write(p)
+}
+
+func (s *slowResponseWriter) Flush() {
+	s.ResponseRecorder.Flush()
+}
+
+func TestDownstreamBackpressureNotAttributedToUpstreamIdleTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+		flusher.Flush()
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	token, keyID, shaHex, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_SLOW_CLIENT_KEY", "k")
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			StreamIdleTimeoutSec: 1,
+		},
+		Foundry: config.FoundryConfig{
+			DefaultEndpoint: upstream.URL,
+			DefaultAPIStyle: config.APIStyleOpenAIV1,
+			Auth: config.FoundryAuthConfig{
+				Mode:      config.FoundryAuthModeAPIKey,
+				APIKeyEnv: "TEST_SLOW_CLIENT_KEY",
+			},
+			ModelMappings: map[string]config.ModelMapping{
+				"gpt-5": {Deployment: "dep-gpt5"},
+			},
+		},
+		Audit: config.AuditConfig{EnablePayloadCapture: false},
+		Users: []config.UserConfig{
+			{
+				UserID:                "alice",
+				RPMLimit:              60,
+				MaxConcurrentRequests: 4,
+				AllowedModels:         []string{"gpt-5"},
+				Keys: []config.KeyConfig{
+					{
+						KeyID:        keyID,
+						APIKeySHA256: shaHex,
+						ExpiresAt:    time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+					},
+				},
+			},
+		},
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	al, err := audit.New(cfg.Audit, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer al.Shutdown(context.Background())
+
+	fa, err := foundry.NewAuthProvider(cfg.Foundry.Auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := config.NewHolder(cfg)
+	h, err := NewHandler(holder, auth.NewAuthenticator(holder, nil), ratelimit.New(), al, fa)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := &slowResponseWriter{ResponseRecorder: httptest.NewRecorder(), delay: 1150 * time.Millisecond}
+	mux.ServeHTTP(rec, req)
+
+	var entry map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if strings.Contains(line, `"event_type":"llm_request"`) {
+			_ = json.Unmarshal([]byte(line), &entry)
+		}
+	}
+	if entry == nil {
+		t.Fatalf("missing llm_request audit entry: %s", logBuf.String())
+	}
+	if got := entry["outcome"]; got != "ok" {
+		t.Fatalf("expected outcome=ok for slow downstream client, got %v", got)
+	}
+}
+
+func TestFallbackTargetWithReusedIDDoesNotInheritBackoff(t *testing.T) {
+	primaryFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "2")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer primaryFail.Close()
+
+	fallbackOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"fb","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
+	}))
+	defer fallbackOK.Close()
+
+	token, keyID, shaHex, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_FB_REUSED_ID_KEY", "k")
+
+	cfg := &config.Config{
+		Foundry: config.FoundryConfig{
+			DefaultEndpoint: primaryFail.URL,
+			DefaultAPIStyle: config.APIStyleOpenAIV1,
+			Auth: config.FoundryAuthConfig{
+				Mode:      config.FoundryAuthModeAPIKey,
+				APIKeyEnv: "TEST_FB_REUSED_ID_KEY",
+			},
+			ModelMappings: map[string]config.ModelMapping{
+				"gpt-5": {
+					Targets: []config.ModelTarget{
+						{ID: "shared", Deployment: "d1", Endpoint: primaryFail.URL, Priority: 1},
+					},
+					FallbackModels: []string{"gpt-4o"},
+				},
+				"gpt-4o": {
+					Targets: []config.ModelTarget{
+						{ID: "shared", Deployment: "d-fb", Endpoint: fallbackOK.URL, Priority: 1},
+					},
+				},
+			},
+		},
+		Router: config.RouterConfig{
+			Strategy:          config.RoutingStrategyPriority,
+			NumRetries:        1,
+			RetryBackoffMS:    500,
+			MaxRetryBackoffMS: 2000,
+		},
+		Audit: config.AuditConfig{EnablePayloadCapture: false},
+		Users: []config.UserConfig{
+			{
+				UserID:                "alice",
+				RPMLimit:              60,
+				MaxConcurrentRequests: 4,
+				AllowedModels:         []string{"gpt-5", "gpt-4o"},
+				Keys: []config.KeyConfig{
+					{
+						KeyID:        keyID,
+						APIKeySHA256: shaHex,
+						ExpiresAt:    time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+					},
+				},
+			},
+		},
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	al, err := audit.New(cfg.Audit, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer al.Shutdown(context.Background())
+
+	fa, err := foundry.NewAuthProvider(cfg.Foundry.Auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := config.NewHolder(cfg)
+	h, err := NewHandler(holder, auth.NewAuthenticator(holder, nil), ratelimit.New(), al, fa)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	start := time.Now()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from fallback model, got %d", rec.Code)
+	}
+	if elapsed >= 400*time.Millisecond {
+		t.Fatalf("expected immediate failover to distinct fallback model target with reused ID, elapsed=%s", elapsed)
+	}
 }
