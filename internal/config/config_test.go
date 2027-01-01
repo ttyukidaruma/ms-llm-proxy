@@ -542,3 +542,136 @@ func TestLiteLLMInspiredConfigValidationAndResolution(t *testing.T) {
 		})
 	}
 }
+
+func TestTrustedProxiesValidationAndPrefixParsing(t *testing.T) {
+	validJSON := `{
+		"server": {
+			"trusted_proxies": [
+				"10.0.0.0/8",
+				"192.168.1.5",
+				"fe80::/10",
+				"fe80::1%eth0",
+				"::ffff:10.10.0.0/112",
+				"::ffff:192.168.1.10"
+			]
+		},
+		"foundry": {
+			"default_endpoint": "https://example.openai.azure.com",
+			"auth": {"mode": "api_key", "api_key_env": "KEY"},
+			"model_mappings": {"m1": {"deployment": "d1"}}
+		}
+	}`
+	if _, err := Parse([]byte(validJSON)); err != nil {
+		t.Fatalf("expected valid trusted_proxies config, got error: %v", err)
+	}
+
+	pfx, err := ParseTrustedProxyPrefix("::ffff:10.10.0.0/112")
+	if err != nil {
+		t.Fatalf("ParseTrustedProxyPrefix(::ffff:10.10.0.0/112): %v", err)
+	}
+	if !pfx.IsValid() || pfx.String() != "10.10.0.0/16" {
+		t.Fatalf("expected 10.10.0.0/16, got %q (valid=%v)", pfx.String(), pfx.IsValid())
+	}
+
+	zonedPfx, err := ParseTrustedProxyPrefix("fe80::1%eth0")
+	if err != nil {
+		t.Fatalf("ParseTrustedProxyPrefix(fe80::1%%eth0): %v", err)
+	}
+	if !zonedPfx.IsValid() || zonedPfx.String() != "fe80::1/128" {
+		t.Fatalf("expected fe80::1/128, got %q (valid=%v)", zonedPfx.String(), zonedPfx.IsValid())
+	}
+
+	badCases := []struct {
+		name    string
+		entry   string
+		wantSub string
+	}{
+		{
+			name:    "IPv4-mapped IPv6 CIDR with prefix length < 96 rejected",
+			entry:   "::ffff:10.10.0.0/80",
+			wantSub: "prefix length must be >= 96",
+		},
+		{
+			name:    "empty entry rejected",
+			entry:   "   ",
+			wantSub: "must not be empty",
+		},
+		{
+			name:    "invalid CIDR rejected",
+			entry:   "10.0.0.0/99",
+			wantSub: "invalid CIDR",
+		},
+		{
+			name:    "invalid IP rejected",
+			entry:   "not-an-ip",
+			wantSub: "invalid IP",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{
+				"server": {"trusted_proxies": ["` + tc.entry + `"]},
+				"foundry": {
+					"default_endpoint": "https://example.openai.azure.com",
+					"auth": {"mode": "api_key", "api_key_env": "KEY"},
+					"model_mappings": {"m1": {"deployment": "d1"}}
+				}
+			}`
+			_, err := Parse([]byte(raw))
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q for %q, got %v", tc.wantSub, tc.entry, err)
+			}
+		})
+	}
+}
+
+func TestAllAPIKeyEnvsCollectsOnlyActiveRouteNames(t *testing.T) {
+	raw := `{
+		"foundry": {
+			"default_endpoint": "https://example.openai.azure.com",
+			"auth": {"mode": "api_key", "api_key_env": "DEFAULT_KEY"},
+			"model_mappings": {
+				"shadowed-mapping": {
+					"api_key_env": "UNUSED_MAPPING_KEY",
+					"targets": [
+						{"id": "t1", "deployment": "d1", "api_key_env": "TARGET_KEY_1"},
+						{"id": "t2", "deployment": "d2", "api_key_env": "TARGET_KEY_2"}
+					]
+				},
+				"partially-overridden": {
+					"api_key_env": "PARTIAL_MAPPING_KEY",
+					"targets": [
+						{"id": "p1", "deployment": "d3", "api_key_env": "TARGET_KEY_3"},
+						{"id": "p2", "deployment": "d4"}
+					]
+				},
+				"single-model": {
+					"deployment": "d5",
+					"api_key_env": "SINGLE_MAPPING_KEY"
+				}
+			}
+		},
+		"audit": {"enable_payload_capture": false}
+	}`
+	cfg, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	got := cfg.AllAPIKeyEnvs()
+	want := []string{
+		"DEFAULT_KEY",
+		"PARTIAL_MAPPING_KEY",
+		"SINGLE_MAPPING_KEY",
+		"TARGET_KEY_1",
+		"TARGET_KEY_2",
+		"TARGET_KEY_3",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("AllAPIKeyEnvs() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("AllAPIKeyEnvs()[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}

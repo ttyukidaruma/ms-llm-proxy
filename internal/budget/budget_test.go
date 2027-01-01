@@ -222,3 +222,126 @@ func TestTrackerPerModelBreakdownPersistenceAndRollover(t *testing.T) {
 		t.Fatalf("expected empty ByModel after monthly rollover, got %+v", snapNext.ByModel)
 	}
 }
+
+func TestCrossInstanceResetPreservesOtherUsersAndReloadAdoptsReset(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "budget.json")
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	proxyTracker, err := Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxyTracker.Record("alice", now, time.UTC, 1000, 0, 500, USDToNanoUSD(5.00)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxyTracker.Record("bob", now, time.UTC, 1000, 0, 500, USDToNanoUSD(2.00)); err != nil {
+		t.Fatal(err)
+	}
+	if err := proxyTracker.Check("alice", now, time.UTC, 100.0, 5.0); !errors.Is(err, ErrDailyBudgetExceeded) {
+		t.Fatalf("expected alice daily budget exceeded before reset, got %v", err)
+	}
+
+	// Simulate CLI opening the same budget store and resetting Alice's daily spend.
+	cliTracker, err := Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := cliTracker.ResetUser("alice", "daily")
+	if err != nil || !found {
+		t.Fatalf("CLI ResetUser failed: found=%v err=%v", found, err)
+	}
+
+	// Before SIGHUP, Bob incurs a new billable request on the running proxy.
+	// Proxy must reread disk under lock so Alice's reset is NOT overwritten and Bob's spend is preserved.
+	if _, err := proxyTracker.Record("bob", now, time.UTC, 500, 0, 250, USDToNanoUSD(1.50)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger Reload (simulating SIGHUP): Alice must now pass daily budget check and Bob must have $3.50.
+	if err := proxyTracker.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if err := proxyTracker.Check("alice", now, time.UTC, 100.0, 5.0); err != nil {
+		t.Fatalf("expected alice allowed after reset + reload, got %v", err)
+	}
+	aliceSnap := proxyTracker.GetSnapshot("alice", now, time.UTC, 100.0, 5.0)
+	if aliceSnap.DailySpentUSD != 0 || math.Abs(aliceSnap.MonthlySpentUSD-5.00) > 1e-9 {
+		t.Fatalf("unexpected alice snapshot after daily reset: %+v", aliceSnap)
+	}
+	bobSnap := proxyTracker.GetSnapshot("bob", now, time.UTC, 100.0, 10.0)
+	if math.Abs(bobSnap.DailySpentUSD-3.50) > 1e-9 || math.Abs(bobSnap.MonthlySpentUSD-3.50) > 1e-9 {
+		t.Fatalf("expected bob spend $3.50 preserved, got %+v", bobSnap)
+	}
+
+	// Corrupt disk file -> Reload must fail and keep previous in-memory ledger intact.
+	if err := os.WriteFile(storePath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := proxyTracker.Reload(); err == nil {
+		t.Fatal("expected Reload to fail on corrupt budget file")
+	}
+	bobSnapAfterErr := proxyTracker.GetSnapshot("bob", now, time.UTC, 100.0, 10.0)
+	if math.Abs(bobSnapAfterErr.MonthlySpentUSD-3.50) > 1e-9 {
+		t.Fatalf("expected in-memory ledger retained after failed Reload, got %+v", bobSnapAfterErr)
+	}
+}
+
+func TestUnpersistedUsageRetainedAcrossLockReadWriteFailuresAndReconciled(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "budget.json")
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	tr, err := Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. Persist $1.00 successfully to disk.
+	if _, err := tr.Record("alice", now, time.UTC, 100, 0, 50, USDToNanoUSD(1.00)); err != nil {
+		t.Fatalf("initial Record: %v", err)
+	}
+
+	// 2. Simulate lock acquisition failure (replace lock file path with a directory).
+	lockPath := storePath + ".lock"
+	_ = os.Remove(lockPath)
+	if err := os.Mkdir(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snapLockFail, err := tr.Record("alice", now, time.UTC, 100, 0, 50, USDToNanoUSD(1.00))
+	if err == nil {
+		t.Fatal("expected error when lock file path is a directory")
+	}
+	if math.Abs(snapLockFail.MonthlySpentUSD-2.00) > 1e-9 {
+		t.Fatalf("expected in-memory snapshot $2.00 after lock failure, got %+v", snapLockFail)
+	}
+
+	// 3. Restore lock path; Reload must still preserve the unpersisted $1.00 on top of disk $1.00.
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Reload(); err != nil {
+		t.Fatalf("Reload after lock recovery: %v", err)
+	}
+	snapAfterReload := tr.GetSnapshot("alice", now, time.UTC, 100, 10)
+	if math.Abs(snapAfterReload.MonthlySpentUSD-2.00) > 1e-9 {
+		t.Fatalf("expected $2.00 preserved across Reload before disk reconciliation, got %+v", snapAfterReload)
+	}
+
+	// 4. Next successful Record of $1.00 must reconcile pending usage with disk -> total $3.00 persisted!
+	snapReconciled, err := tr.Record("alice", now, time.UTC, 100, 0, 50, USDToNanoUSD(1.00))
+	if err != nil {
+		t.Fatalf("Record after recovery: %v", err)
+	}
+	if math.Abs(snapReconciled.MonthlySpentUSD-3.00) > 1e-9 {
+		t.Fatalf("expected reconciled total $3.00, got %+v", snapReconciled)
+	}
+
+	// Re-open from disk to confirm $3.00 was persisted and not lost.
+	tr2, err := Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted := tr2.GetSnapshot("alice", now, time.UTC, 100, 10)
+	if math.Abs(persisted.MonthlySpentUSD-3.00) > 1e-9 {
+		t.Fatalf("expected $3.00 persisted on disk, got %+v", persisted)
+	}
+}
