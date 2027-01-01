@@ -36,6 +36,7 @@ type Handler struct {
 	auth        *auth.Authenticator
 	limiter     *ratelimit.Limiter
 	authFailLim *ratelimit.IPRateLimiter
+	clientIP    *ratelimit.ClientIPResolver
 	auditLogger *audit.Logger
 	foundryAuth foundry.AuthProvider
 	budget      *budget.Tracker
@@ -121,6 +122,7 @@ func NewHandler(
 		auth:        authenticator,
 		limiter:     limiter,
 		authFailLim: ratelimit.NewIPRateLimiter(),
+		clientIP:    ratelimit.NewClientIPResolver(),
 		auditLogger: auditLogger,
 		foundryAuth: foundryAuth,
 		router:      router.New(),
@@ -177,44 +179,45 @@ func (h *Handler) authenticateReadEndpoint(
 	realStart time.Time,
 	reqID string,
 	cfg *config.Config,
-) (*auth.Principal, func(), bool) {
+) (*auth.Principal, string, func(), bool) {
 	w.Header().Set("X-Request-Id", reqID)
-	if h.authFailLim.IsLimited(r.RemoteAddr, cfg.Server.AuthFailureRPM) {
-		h.logReject(now, realStart, reqID, "", "", r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
+	clientAddr := h.clientIP.Resolve(cfg, r)
+	if h.authFailLim.IsLimited(clientAddr, cfg.Server.AuthFailureRPM) {
+		h.logReject(now, realStart, reqID, "", "", clientAddr, r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
 		h.metrics.ObserveRequest(r.URL.Path, "", "auth_rate_limited", http.StatusTooManyRequests, time.Since(realStart))
-		retryAfter := h.authFailLim.RetryAfterSeconds(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		retryAfter := h.authFailLim.RetryAfterSeconds(clientAddr, cfg.Server.AuthFailureRPM)
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Too many authentication failures. Please try again later.")
-		return nil, nil, false
+		return nil, "", nil, false
 	}
 
 	rawToken, err := auth.ExtractBearer(r.Header.Get("Authorization"))
 	if err != nil {
-		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
-		h.logReject(now, realStart, reqID, "", "", r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
+		h.authFailLim.Allow(clientAddr, cfg.Server.AuthFailureRPM)
+		h.logReject(now, realStart, reqID, "", "", clientAddr, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, "", "auth_failed", http.StatusUnauthorized, time.Since(realStart))
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid or missing API key.")
-		return nil, nil, false
+		return nil, "", nil, false
 	}
 	principal, keyID, err := h.auth.Authenticate(rawToken, now)
 	if err != nil {
-		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
-		h.logReject(now, realStart, reqID, "", keyID, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
+		h.authFailLim.Allow(clientAddr, cfg.Server.AuthFailureRPM)
+		h.logReject(now, realStart, reqID, "", keyID, clientAddr, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, "", "auth_failed", http.StatusUnauthorized, time.Since(realStart))
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid, revoked, or expired API key.")
-		return nil, nil, false
+		return nil, "", nil, false
 	}
 
 	releaseLimit, quota, err := h.limiter.AcquireWithTPM(principal.UserID, principal.RPMLimit, 0, principal.MaxConcurrent)
 	if err != nil {
 		applyRateLimitHeaders(w.Header(), quota)
-		h.logReject(now, realStart, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusTooManyRequests, "rate_limited", err.Error())
+		h.logReject(now, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, "", "", "", http.StatusTooManyRequests, "rate_limited", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, "", "rate_limited", http.StatusTooManyRequests, time.Since(realStart))
 		h.writeRateLimitError(w, principal.UserID, quota, err)
-		return nil, nil, false
+		return nil, "", nil, false
 	}
 	applyRateLimitHeaders(w.Header(), quota)
-	return principal, releaseLimit, true
+	return principal, clientAddr, releaseLimit, true
 }
 
 func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -223,7 +226,7 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	reqID := audit.NewRequestID(now)
 	cfg := h.cfgHolder.Get()
 
-	principal, releaseLimit, ok := h.authenticateReadEndpoint(w, r, now, realStart, reqID, cfg)
+	principal, _, releaseLimit, ok := h.authenticateReadEndpoint(w, r, now, realStart, reqID, cfg)
 	if !ok {
 		return
 	}
@@ -273,7 +276,7 @@ func (h *Handler) handleGetModel(w http.ResponseWriter, r *http.Request) {
 	reqID := audit.NewRequestID(now)
 	cfg := h.cfgHolder.Get()
 
-	principal, releaseLimit, ok := h.authenticateReadEndpoint(w, r, now, realStart, reqID, cfg)
+	principal, clientAddr, releaseLimit, ok := h.authenticateReadEndpoint(w, r, now, realStart, reqID, cfg)
 	if !ok {
 		return
 	}
@@ -289,13 +292,13 @@ func (h *Handler) handleGetModel(w http.ResponseWriter, r *http.Request) {
 	canonical, exists := cfg.CanonicalModelName(model)
 	allowed := principal.AllowsModel(model) || (exists && principal.AllowsModel(canonical))
 	if !allowed {
-		h.logReject(now, realStart, reqID, principal.UserID, principal.KeyID, r, model, "", "", http.StatusForbidden, "forbidden", "model not allowed")
+		h.logReject(now, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, model, "", "", http.StatusForbidden, "forbidden", "model not allowed")
 		h.metrics.ObserveRequest(r.URL.Path, "", "forbidden", http.StatusForbidden, time.Since(realStart))
 		writeOpenAIError(w, http.StatusForbidden, "permission_error", "Model is not permitted for this user.")
 		return
 	}
 	if !exists {
-		h.logReject(now, realStart, reqID, principal.UserID, principal.KeyID, r, model, "", "", http.StatusNotFound, "model_not_found", "model not mapped")
+		h.logReject(now, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, model, "", "", http.StatusNotFound, "model_not_found", "model not mapped")
 		h.metrics.ObserveRequest(r.URL.Path, "", "model_not_found", http.StatusNotFound, time.Since(realStart))
 		writeOpenAIError(w, http.StatusNotFound, "invalid_request_error", "Requested model is not configured.")
 		return
@@ -317,7 +320,7 @@ func (h *Handler) handleMyUsage(w http.ResponseWriter, r *http.Request) {
 	reqID := audit.NewRequestID(now)
 	cfg := h.cfgHolder.Get()
 
-	principal, releaseLimit, ok := h.authenticateReadEndpoint(w, r, now, realStart, reqID, cfg)
+	principal, _, releaseLimit, ok := h.authenticateReadEndpoint(w, r, now, realStart, reqID, cfg)
 	if !ok {
 		return
 	}
@@ -392,26 +395,27 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	defer decInflight()
 
 	// 1. Pre-auth brute-force protection (ASVS v5.0 V6.3.1) & personal API key authentication.
-	if h.authFailLim.IsLimited(r.RemoteAddr, cfg.Server.AuthFailureRPM) {
-		h.logReject(start, realStart, reqID, "", "", r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
+	clientAddr := h.clientIP.Resolve(cfg, r)
+	if h.authFailLim.IsLimited(clientAddr, cfg.Server.AuthFailureRPM) {
+		h.logReject(start, realStart, reqID, "", "", clientAddr, r, "", "", "", http.StatusTooManyRequests, "auth_rate_limited", "too many authentication failures from client IP")
 		h.metrics.ObserveRequest(r.URL.Path, "", "auth_rate_limited", http.StatusTooManyRequests, time.Since(realStart))
-		retryAfter := h.authFailLim.RetryAfterSeconds(r.RemoteAddr, cfg.Server.AuthFailureRPM)
+		retryAfter := h.authFailLim.RetryAfterSeconds(clientAddr, cfg.Server.AuthFailureRPM)
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "Too many authentication failures. Please try again later.")
 		return
 	}
 	rawToken, err := auth.ExtractBearer(r.Header.Get("Authorization"))
 	if err != nil {
-		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
-		h.logReject(start, realStart, reqID, "", "", r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
+		h.authFailLim.Allow(clientAddr, cfg.Server.AuthFailureRPM)
+		h.logReject(start, realStart, reqID, "", "", clientAddr, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, "", "auth_failed", http.StatusUnauthorized, time.Since(realStart))
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid or missing API key.")
 		return
 	}
 	principal, keyID, err := h.auth.Authenticate(rawToken, start)
 	if err != nil {
-		h.authFailLim.Allow(r.RemoteAddr, cfg.Server.AuthFailureRPM)
-		h.logReject(start, realStart, reqID, "", keyID, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
+		h.authFailLim.Allow(clientAddr, cfg.Server.AuthFailureRPM)
+		h.logReject(start, realStart, reqID, "", keyID, clientAddr, r, "", "", "", http.StatusUnauthorized, "auth_failed", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, "", "auth_failed", http.StatusUnauthorized, time.Since(realStart))
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "Invalid, revoked, or expired API key.")
 		return
@@ -419,7 +423,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 
 	// 1b. Enforce application/json Content-Type on JSON API endpoints (ASVS v5.0 V4.1/V4.2).
 	if !isJSONContentType(r.Header.Get("Content-Type")) {
-		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, "", "", "", http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
 		h.metrics.ObserveRequest(r.URL.Path, "", "unsupported_media_type", http.StatusUnsupportedMediaType, time.Since(realStart))
 		writeOpenAIError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "Content-Type must be application/json.")
 		return
@@ -431,12 +435,12 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusRequestEntityTooLarge, "request_too_large", err.Error())
+			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, "", "", "", http.StatusRequestEntityTooLarge, "request_too_large", err.Error())
 			h.metrics.ObserveRequest(r.URL.Path, "", "request_too_large", http.StatusRequestEntityTooLarge, time.Since(realStart))
 			writeOpenAIError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "Request body exceeds maximum allowed size.")
 			return
 		}
-		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusBadRequest, "invalid_request", err.Error())
+		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, "", "", "", http.StatusBadRequest, "invalid_request", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, "", "invalid_request", http.StatusBadRequest, time.Since(realStart))
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Failed to read request body.")
 		return
@@ -445,7 +449,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	// 3. Parse JSON body strictly (single JSON object, no trailing tokens) to inspect model & stream flag.
 	var bodyMap map[string]any
 	if err := decodeStrictJSONObject(origBody, &bodyMap); err != nil {
-		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusBadRequest, "invalid_request", "invalid JSON")
+		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, "", "", "", http.StatusBadRequest, "invalid_request", "invalid JSON")
 		h.metrics.ObserveRequest(r.URL.Path, "", "invalid_request", http.StatusBadRequest, time.Since(realStart))
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Request body must be a valid JSON object.")
 		return
@@ -453,7 +457,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	requestedModel, _ := bodyMap["model"].(string)
 	requestedModel = strings.TrimSpace(requestedModel)
 	if requestedModel == "" {
-		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, "", "", "", http.StatusBadRequest, "invalid_request", "missing model")
+		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, "", "", "", http.StatusBadRequest, "invalid_request", "missing model")
 		h.metrics.ObserveRequest(r.URL.Path, "", "invalid_request", http.StatusBadRequest, time.Since(realStart))
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Field 'model' is required.")
 		return
@@ -462,7 +466,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	// 4. Authorize model access (resolving aliases safely while preserving default-deny ASVS V8.2).
 	canonicalModel, modelExists := cfg.CanonicalModelName(requestedModel)
 	if !principal.AllowsModel(requestedModel) && (!modelExists || !principal.AllowsModel(canonicalModel)) {
-		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, requestedModel, "", "", http.StatusForbidden, "forbidden", "model not allowed")
+		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, requestedModel, "", "", http.StatusForbidden, "forbidden", "model not allowed")
 		h.metrics.ObserveRequest(r.URL.Path, requestedModel, "forbidden", http.StatusForbidden, time.Since(realStart))
 		writeOpenAIError(w, http.StatusForbidden, "permission_error", "Model is not permitted for this user.")
 		return
@@ -473,7 +477,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		return principal.AllowsModel(m)
 	})
 	if !ok || len(plan) == 0 {
-		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, requestedModel, "", "", http.StatusNotFound, "model_not_found", "model not mapped")
+		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, requestedModel, "", "", http.StatusNotFound, "model_not_found", "model not mapped")
 		h.metrics.ObserveRequest(r.URL.Path, requestedModel, "model_not_found", http.StatusNotFound, time.Since(realStart))
 		writeOpenAIError(w, http.StatusNotFound, "invalid_request_error", "Requested model is not configured.")
 		return
@@ -484,7 +488,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	releaseLimit, quota, err := h.limiter.AcquireWithTPM(principal.UserID, principal.RPMLimit, principal.TPMLimit, principal.MaxConcurrent)
 	if err != nil {
 		applyRateLimitHeaders(w.Header(), quota)
-		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, requestedModel, primaryRoute.Deployment, primaryRoute.APIStyle, http.StatusTooManyRequests, "rate_limited", err.Error())
+		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, requestedModel, primaryRoute.Deployment, primaryRoute.APIStyle, http.StatusTooManyRequests, "rate_limited", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, canonicalModel, "rate_limited", http.StatusTooManyRequests, time.Since(realStart))
 		h.writeRateLimitError(w, principal.UserID, quota, err)
 		return
@@ -502,7 +506,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 			} else if errors.Is(err, budget.ErrDailyBudgetExceeded) {
 				msg = "Daily budget limit exceeded."
 			}
-			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, requestedModel, primaryRoute.Deployment, primaryRoute.APIStyle, http.StatusTooManyRequests, "budget_exceeded", err.Error())
+			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, requestedModel, primaryRoute.Deployment, primaryRoute.APIStyle, http.StatusTooManyRequests, "budget_exceeded", err.Error())
 			h.metrics.ObserveRequest(r.URL.Path, canonicalModel, "budget_exceeded", http.StatusTooManyRequests, time.Since(realStart))
 			writeOpenAIError(w, http.StatusTooManyRequests, "insufficient_quota", msg)
 			return
@@ -522,7 +526,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 				RequestID:       reqID,
 				UserID:          principal.UserID,
 				KeyID:           principal.KeyID,
-				RemoteAddr:      r.RemoteAddr,
+				RemoteAddr:      clientAddr,
 				EndpointPath:    r.URL.Path,
 				ModelRequested:  requestedModel,
 				ModelDeployment: primaryRoute.Deployment,
@@ -562,7 +566,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 
 	// 7. Enforce audit admission policy (Graceful / Strict Fail-Closed).
 	if err := h.auditLogger.CheckAdmission(r.Context()); err != nil {
-		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, requestedModel, primaryRoute.Deployment, primaryRoute.APIStyle, http.StatusServiceUnavailable, "audit_blocked", err.Error())
+		h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, requestedModel, primaryRoute.Deployment, primaryRoute.APIStyle, http.StatusServiceUnavailable, "audit_blocked", err.Error())
 		h.metrics.ObserveRequest(r.URL.Path, canonicalModel, "audit_blocked", http.StatusServiceUnavailable, time.Since(realStart))
 		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", "Proxy audit subsystem is unavailable; request blocked by Fail-Closed policy.")
 		return
@@ -642,7 +646,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 
 		targetURL, transformedBody, err := buildUpstreamRequest(route, r.URL, bodyMap, baseForwardBody)
 		if err != nil {
-			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, requestedModel, route.Deployment, route.APIStyle, http.StatusInternalServerError, "routing_error", err.Error())
+			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, requestedModel, route.Deployment, route.APIStyle, http.StatusInternalServerError, "routing_error", err.Error())
 			h.metrics.ObserveRequest(r.URL.Path, canonicalModel, "routing_error", http.StatusInternalServerError, time.Since(realStart))
 			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "Failed to build upstream request.")
 			return
@@ -650,7 +654,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 
 		outReq, err := http.NewRequestWithContext(proxyCtx, r.Method, targetURL.String(), bytes.NewReader(transformedBody))
 		if err != nil {
-			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, requestedModel, route.Deployment, route.APIStyle, http.StatusInternalServerError, "routing_error", err.Error())
+			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, requestedModel, route.Deployment, route.APIStyle, http.StatusInternalServerError, "routing_error", err.Error())
 			h.metrics.ObserveRequest(r.URL.Path, canonicalModel, "routing_error", http.StatusInternalServerError, time.Since(realStart))
 			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "Failed to build upstream request.")
 			return
@@ -670,7 +674,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 			if attempt+1 < maxAttempts {
 				continue
 			}
-			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, r, requestedModel, route.Deployment, route.APIStyle, http.StatusBadGateway, "upstream_auth_error", "failed to acquire foundry credentials")
+			h.logReject(start, realStart, reqID, principal.UserID, principal.KeyID, clientAddr, r, requestedModel, route.Deployment, route.APIStyle, http.StatusBadGateway, "upstream_auth_error", "failed to acquire foundry credentials")
 			h.metrics.ObserveRequest(r.URL.Path, route.CanonicalModel, "upstream_auth_error", http.StatusBadGateway, time.Since(realStart))
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Upstream authentication unavailable.")
 			return
@@ -878,7 +882,7 @@ func (h *Handler) handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		RequestID:          reqID,
 		UserID:             principal.UserID,
 		KeyID:              principal.KeyID,
-		RemoteAddr:         r.RemoteAddr,
+		RemoteAddr:         clientAddr,
 		EndpointPath:       r.URL.Path,
 		ModelRequested:     requestedModel,
 		ModelServed:        servedRoute.CanonicalModel,
@@ -1217,7 +1221,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 func (h *Handler) logReject(
 	ts time.Time,
 	realStart time.Time,
-	reqID, userID, keyID string,
+	reqID, userID, keyID, clientAddr string,
 	r *http.Request,
 	modelReq, modelDep, apiStyle string,
 	status int,
@@ -1232,7 +1236,7 @@ func (h *Handler) logReject(
 		RequestID:       reqID,
 		UserID:          userID,
 		KeyID:           keyID,
-		RemoteAddr:      r.RemoteAddr,
+		RemoteAddr:      clientAddr,
 		EndpointPath:    r.URL.Path,
 		ModelRequested:  modelReq,
 		ModelDeployment: modelDep,
