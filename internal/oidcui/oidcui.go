@@ -338,12 +338,12 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var claims struct {
-		PreferredUsername string   `json:"preferred_username"`
-		Email             string   `json:"email"`
-		Subject           string   `json:"sub"`
-		TenantID          string   `json:"tid"`
-		AMR               []string `json:"amr"`
-		ACR               string   `json:"acr"`
+		PreferredUsername string          `json:"preferred_username"`
+		Email             string          `json:"email"`
+		Subject           string          `json:"sub"`
+		TenantID          json.RawMessage `json:"tid"`
+		AMR               json.RawMessage `json:"amr"`
+		ACR               json.RawMessage `json:"acr"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", "anonymous", "", "claims_parse_failed", "remote="+r.RemoteAddr)
@@ -360,25 +360,39 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ASVS v5.0 Level 3 (V6.5/V6.7, V9.2): Enforce optional Entra ID tenant, AMR, and ACR claim policies.
+	// Policy claims are decoded only when their corresponding policy list is configured, preserving
+	// backwards compatibility when optional policies are disabled while remaining fail-closed when enabled.
 	oidcCfg := h.cfgHolder.Get().OIDC
-	if len(oidcCfg.AllowedTenantIDs) > 0 && !containsFoldTrimmed(oidcCfg.AllowedTenantIDs, claims.TenantID) {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", userID, "", "tenant_not_allowed", "tid="+sanitizeLogToken(claims.TenantID))
-		http.Error(w, "tenant is not permitted by security policy", http.StatusForbidden)
-		return
+	if len(oidcCfg.AllowedTenantIDs) > 0 {
+		tid, ok := decodeStringClaim(claims.TenantID)
+		if !ok || !containsFoldTrimmed(oidcCfg.AllowedTenantIDs, tid) {
+			h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", userID, "", "tenant_not_allowed", "tid="+sanitizeLogToken(tid))
+			http.Error(w, "tenant is not permitted by security policy", http.StatusForbidden)
+			return
+		}
 	}
 	if len(oidcCfg.RequiredAMR) > 0 {
+		amr, ok := decodeStringSliceClaim(claims.AMR)
+		if !ok {
+			h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", userID, "", "amr_requirement_unmet", "invalid_or_missing_amr")
+			http.Error(w, "authentication method does not meet security policy", http.StatusForbidden)
+			return
+		}
 		for _, reqMethod := range oidcCfg.RequiredAMR {
-			if !containsFoldTrimmed(claims.AMR, reqMethod) {
+			if !containsFoldTrimmed(amr, reqMethod) {
 				h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", userID, "", "amr_requirement_unmet", "missing="+sanitizeLogToken(reqMethod))
 				http.Error(w, "authentication method does not meet security policy", http.StatusForbidden)
 				return
 			}
 		}
 	}
-	if len(oidcCfg.RequiredACR) > 0 && !containsExactTrimmed(oidcCfg.RequiredACR, claims.ACR) {
-		h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", userID, "", "acr_requirement_unmet", "acr="+sanitizeLogToken(claims.ACR))
-		http.Error(w, "authentication context class does not meet security policy", http.StatusForbidden)
-		return
+	if len(oidcCfg.RequiredACR) > 0 {
+		acr, ok := decodeStringClaim(claims.ACR)
+		if !ok || !containsExactTrimmed(oidcCfg.RequiredACR, acr) {
+			h.auditLogger.LogControl(slog.LevelWarn, "oidc_login_failed", userID, "", "acr_requirement_unmet", "acr="+sanitizeLogToken(acr))
+			http.Error(w, "authentication context class does not meet security policy", http.StatusForbidden)
+			return
+		}
 	}
 
 	displayName := firstNonEmpty(claims.PreferredUsername, claims.Email, userID)
@@ -885,6 +899,29 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func decodeStringClaim(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	s = strings.TrimSpace(s)
+	return s, s != ""
+}
+
+func decodeStringSliceClaim(raw json.RawMessage) ([]string, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var arr []string
+	if err := json.Unmarshal(raw, &arr); err != nil || arr == nil {
+		return nil, false
+	}
+	return arr, true
 }
 
 func containsFoldTrimmed(list []string, target string) bool {

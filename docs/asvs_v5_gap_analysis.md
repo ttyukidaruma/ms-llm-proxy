@@ -94,7 +94,7 @@
 | V6.3.2（デフォルトアカウント排除） | L1 | デフォルト認証情報・ビルトインアカウントを持たない | **充足** | デフォルトユーザなし |
 | V6.4（資格情報ライフサイクル） | L2 | 十分なエントロピー（256-bit CSPRNG）、ハッシュ保存、定数時間照合、有効期限、即時失効 | **充足** | `auth.go` / `patstore.go` で実装済み |
 | V6.5 / V6.8（MFA・IdP 連携認証） | L2 | IdP（Entra ID）による MFA 強制 | **運用依存** | Entra ID 側の条件付きアクセスで MFA を強制する運用前提 |
-| V6.5 / V6.7（フィッシング耐性 MFA・ハードウェア認証） | L3 | FIDO2/パスキー等のフィッシング耐性 MFA を ID Token クレーム（`amr`/`acr`）でアプリ側でも強制検証 | **充足（任意設定）** | `oidc.required_amr`（例: `["mfa", "fido"]`）および `oidc.required_acr` による ID Token クレーム強制検証を `oidcui.go` に実装済み |
+| V6.5 / V6.7（フィッシング耐性 MFA・ハードウェア認証） | L3 | FIDO2/パスキー等のフィッシング耐性 MFA を ID Token クレーム（`amr`/`acr`）でアプリ側でも強制検証 | **充足（任意設定・IdP 構成前提）** | `oidc.required_amr`（例: `["mfa", "fido"]`）および `oidc.required_acr` による ID Token クレーム強制検証を `oidcui.go` に実装済み。なお Entra ID v2.0 エンドポイントではデフォルトで `amr`/`acr` が送出されないため、IdP 側で該当クレーム送出（Optional Claims / 認証コンテキスト構成等）を確認した上で有効化すること（未送出時は fail-closed で 403 拒否） |
 
 ### V7: Session Management
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |

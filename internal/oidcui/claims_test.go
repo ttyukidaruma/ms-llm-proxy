@@ -210,4 +210,31 @@ func TestOIDCClaimEnforcementTenantAMRACR(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(logs, `"action":"oidc_login"`) {
 		t.Fatalf("expected 200 and oidc_login success, got code=%d logs=%s", code, logs)
 	}
+
+	// 5. Non-string acr / non-array amr fails closed (403) when policy is enabled
+	code, logs = runLogin(map[string]any{
+		"tid": "tenant-aaa-111",
+		"amr": []string{"mfa", "fido"},
+		"acr": 1,
+	})
+	if code != http.StatusForbidden || !strings.Contains(logs, `"result":"acr_requirement_unmet"`) {
+		t.Fatalf("expected 403 acr_requirement_unmet for non-string acr when required_acr set, got code=%d logs=%s", code, logs)
+	}
+
+	// 6. When optional claim policies are all disabled, non-standard claim types (e.g. numeric acr)
+	// must NOT break login decoding (backwards compatibility).
+	cfgDisabled := *cfg
+	cfgDisabled.OIDC.AllowedTenantIDs = nil
+	cfgDisabled.OIDC.RequiredAMR = nil
+	cfgDisabled.OIDC.RequiredACR = nil
+	holder.Store(&cfgDisabled)
+
+	code, logs = runLogin(map[string]any{
+		"tid": 12345,
+		"amr": "mfa",
+		"acr": 1,
+	})
+	if code != http.StatusOK || !strings.Contains(logs, `"action":"oidc_login"`) {
+		t.Fatalf("expected 200 when optional claim policies are disabled, got code=%d logs=%s", code, logs)
+	}
 }
