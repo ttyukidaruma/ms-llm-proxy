@@ -12,6 +12,13 @@ import (
 
 func TestRegistryPrometheusOutputAndConcurrency(t *testing.T) {
 	reg := NewRegistry(func() bool { return true }, func() int64 { return 2 })
+	reg.SetAuditSpoolMetricsFuncs(
+		func() int { return 5 },
+		func() int { return 256 },
+		func() (uint64, bool) { return 4294967296, true },
+	)
+	expTime := time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)
+	reg.SetTLSCertExpiryFunc(func() time.Time { return expTime })
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -21,6 +28,7 @@ func TestRegistryPrometheusOutputAndConcurrency(t *testing.T) {
 			dec := reg.IncInflight()
 			defer dec()
 			reg.ObserveRequest("/v1/chat/completions", "gpt-5", "ok", 200, 150*time.Millisecond)
+			reg.ObserveUpstreamTTFB("gpt-5", 80*time.Millisecond)
 			reg.ObserveTokensAndCost("gpt-5", 1000, 200, 500, 6_000_000)
 			reg.ObserveRetries("gpt-5", 1)
 			reg.ObserveFallback("gpt-5", "gpt-4o")
@@ -35,10 +43,15 @@ func TestRegistryPrometheusOutputAndConcurrency(t *testing.T) {
 
 	for _, want := range []string{
 		"foundry_proxy_inflight_requests 0",
+		"foundry_proxy_tls_cert_expiry_timestamp_seconds 1811808000",
 		"foundry_proxy_audit_healthy 1",
 		"foundry_proxy_audit_dropped_total 2",
+		"foundry_proxy_audit_queue_length 5",
+		"foundry_proxy_audit_queue_capacity 256",
+		"foundry_proxy_audit_spool_free_bytes 4294967296",
 		`foundry_proxy_requests_total{endpoint="/v1/chat/completions",model="gpt-5",outcome="ok",status_class="2xx"} 8`,
 		`foundry_proxy_request_duration_seconds_count{endpoint="/v1/chat/completions"} 8`,
+		`foundry_proxy_upstream_ttfb_seconds_count{model="gpt-5"} 8`,
 		`foundry_proxy_tokens_total{model="gpt-5",type="prompt"} 8000`,
 		`foundry_proxy_tokens_total{model="gpt-5",type="cached"} 1600`,
 		`foundry_proxy_tokens_total{model="gpt-5",type="completion"} 4000`,
@@ -93,6 +106,9 @@ func TestMetricsHTTPHandlerAuthAndBruteForceASVS(t *testing.T) {
 	if recThrottled.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after brute-force failures, got %d", recThrottled.Code)
 	}
+	if recThrottled.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429 /metrics response")
+	}
 
 	// Valid token from clean IP -> 200 + Cache-Control: no-store + Prometheus text.
 	reqOK := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -108,5 +124,24 @@ func TestMetricsHTTPHandlerAuthAndBruteForceASVS(t *testing.T) {
 	}
 	if !strings.Contains(recOK.Body.String(), "foundry_proxy_audit_healthy 1") {
 		t.Fatalf("unexpected metrics body: %s", recOK.Body.String())
+	}
+}
+
+func TestRegistryCardinalityOverflowAggregation(t *testing.T) {
+	reg := NewRegistry(func() bool { return true }, func() int64 { return 0 })
+	for i := 0; i < maxLabelCardinality+5; i++ {
+		mdl := "model-" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26)%10)) + "-" + string(rune('0'+(i/260)%10))
+		reg.ObserveRequest("/v1/chat/completions", mdl, "ok", 200, 10*time.Millisecond)
+		reg.ObserveUpstreamTTFB(mdl, 10*time.Millisecond)
+	}
+
+	var buf bytes.Buffer
+	reg.WritePrometheus(&buf)
+	out := buf.String()
+	if !strings.Contains(out, `foundry_proxy_requests_total{endpoint="other",model="other",outcome="overflow",status_class="2xx"} 5`) {
+		t.Fatalf("expected overflow aggregation counter = 5, got:\n%s", out)
+	}
+	if !strings.Contains(out, `foundry_proxy_upstream_ttfb_seconds_count{model="other"} 5`) {
+		t.Fatalf("expected upstream TTFB overflow histogram count = 5, got:\n%s", out)
 	}
 }

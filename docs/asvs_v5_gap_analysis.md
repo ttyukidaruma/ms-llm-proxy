@@ -33,17 +33,17 @@
 | **V3** | Web Frontend Security | 適用（OIDC UI） | **充足（改修済み）** | **充足（改修済み）** | HSTS、`nosniff`、`Referrer-Policy`、`X-Frame-Options`、CSP リクエスト毎 nonce 化（`'unsafe-inline'` 排除）、`__Host-` Cookie、`Origin`/`Sec-Fetch-Site` 検証を実装済み |
 | **V4** | API and Web Service | 適用 | **充足（改修済み）** | L3ギャップあり | `POST /v1/*` で `Content-Type: application/json` を強制（`415` 返却）、レスポンス `charset=utf-8` 明示済み。L3 は厳格 OpenAPI スキーマ検証 |
 | **V5** | File Handling | 限定的 | **充足** | **充足** | ユーザファイルアップロードなし。ファイルパスに外部入力を一切使用しない（ULID 生成） |
-| **V6** | Authentication | 適用 | **充足（改修済み・運用併用）** | L3ギャップあり | 認証失敗・ログイン試行に対する IP ベースレート制限（`IPRateLimiter`）実装済み。MFA は Entra ID 運用依存。L3 は IdP `amr`/`acr` 検証・ハードウェア MFA 強制 |
+| **V6** | Authentication | 適用 | **充足（改修済み・運用併用）** | **一部 L3 充足** | 認証失敗・ログイン試行に対する IP ベースレート制限（`IPRateLimiter`）実装済み。任意の ID Token `amr`/`acr` 検証（`oidc.required_amr` / `oidc.required_acr`）に対応済み |
 | **V7** | Session Management | 適用（OIDC UI） | **充足（改修済み）** | L3ギャップあり | サーバ側セッションストア（256-bit `session_id`）、NIST SP 800-63B-4 AAL2 整合のタイムアウト文書化（V7.1.1）、アイドルタイムアウト（60 分）、絶対有効期限（24 時間）、ログアウト時サーバ側即時失効を実装済み。L3 は分散ストア・Back-Channel Logout・再認証 |
 | **V8** | Authorization | 適用 | **充足（強化済み）** | L3ギャップあり | モデル allowlist（デフォルト拒否）・PAT 所有者照合に加え、フォールバックモデル（`fallback_models`）のユーザ認可強制、PAT 発行時の最小権限モデルスコープ絞り込み、`/v1/me/usage` の本人限定参照、`/metrics` の認証／ループバック強制を実装済み。L3 は Entra ID グループ／無効化同期による自動失効 |
-| **V9** | Self-Contained Tokens | 適用（OIDC ID Token） | **充足** | L3ギャップあり | `go-oidc/v3` による署名・JWKS・`iss`/`aud`/`exp` 検証。L3 は `auth_time`/`acr`/`amr`/`tid` 厳格検証 |
+| **V9** | Self-Contained Tokens | 適用（OIDC ID Token） | **充足** | **一部 L3 充足** | `go-oidc/v3` による署名・JWKS・`iss`/`aud`/`exp` 検証に加え、任意の `tid`（`allowed_tenant_ids`）・`amr`・`acr` クレーム検証に対応済み（`auth_time` 鮮度強制は将来課題） |
 | **V10** | OAuth and OIDC | 適用 | **充足（改修済み）** | L3ギャップあり | **`V10.5.2`: 不変 `sub` クレームによるユーザ識別**、`state` のサーバ側ワンタイム消費、IdP `?error=` 安全処理を実装済み。L3 は PAR/JAR/DPoP/Back-Channel Logout |
 | **V11** | Cryptography | 適用 | **充足（改修済み）** | L3ギャップあり | Go 標準ライブラリ `crypto/hkdf` による用途別鍵導出（ログイン state / セッション鍵分離）実装済み。L3 は FIPS 140-3・HSM/KMS 統合・無停止鍵ローテーション |
 | **V12** | Secure Communication | 適用 | **充足（改修済み）** | L3ギャップあり | 非ループバック上流/OIDC URL での `https://` 強制を実装済み。L3 は全ホップ mTLS 強制・OCSP/CRL・短命証明書自動更新 |
 | **V13** | Configuration | 適用 | **充足（改修済み）** | L3ギャップあり | systemd `LoadCredential` (`CREDENTIALS_DIRECTORY`) 読み込み対応済み。L3 は Vault/Key Vault 動的シークレット・署名済み不変イメージ |
 | **V14** | Data Protection | 適用 | **充足（改修済み）** | 一部 L3 充足 | 全機微エンドポイントでの `Cache-Control: no-store` 統一・上流によるセキュリティヘッダ弱体化防止に加え、RE2 線形時間プリコール機微情報・PII ガードレール（`block`/`redact`/`audit_only`、層 2 スプールへのマスク保存対応）を実装済み。L3 残課題は層 2 スプール・`pats.json` の KMS エンベロープ暗号化 |
 | **V15** | Secure Coding and Architecture | 適用 | **充足（運用併用）** | **一部 L3 充足** | ホワイトリスト最小依存（外部 3 モジュールのみ）・`-race` テスト・原子的ファイル書込に加え、CI での定期 `govulncheck`・`gosec`・セキュリティ重要パーサ向け Go ネイティブ Fuzz テスト（`go test -fuzz`）を組み込み済み（SLSA/SBOM 署名・専用 seccomp は将来課題） |
-| **V16** | Security Logging and Error Handling | 適用 | **充足（改修済み）** | L3ギャップあり | OIDC 失敗・CSRF 拒否・セッション失効・PAT 失効拒否の Control Plane 監査ログ、Panic リカバリミドルウェア実装済み。L3 は暗号学的ログハッシュチェーン／署名・mTLS 直接転送 |
+| **V16** | Security Logging and Error Handling | 適用 | **充足（改修済み）** | **一部 L3 充足** | OIDC 失敗・CSRF 拒否・セッション失効・PAT 失効拒否の Control Plane 監査ログ、Panic リカバリミドルウェアに加え、任意の層 1 ハッシュ／HMAC チェーン（`audit.enable_hash_chain`）および `audit-verify` 改ざん検証 CLI を実装済み（SIEM 直接 mTLS 転送は将来課題） |
 | **V17** | WebRTC | 対象外 | **対象外 (N/A)** | **対象外 (N/A)** | WebRTC 未使用 |
 
 ---
@@ -94,7 +94,7 @@
 | V6.3.2（デフォルトアカウント排除） | L1 | デフォルト認証情報・ビルトインアカウントを持たない | **充足** | デフォルトユーザなし |
 | V6.4（資格情報ライフサイクル） | L2 | 十分なエントロピー（256-bit CSPRNG）、ハッシュ保存、定数時間照合、有効期限、即時失効 | **充足** | `auth.go` / `patstore.go` で実装済み |
 | V6.5 / V6.8（MFA・IdP 連携認証） | L2 | IdP（Entra ID）による MFA 強制 | **運用依存** | Entra ID 側の条件付きアクセスで MFA を強制する運用前提 |
-| V6.5 / V6.7（フィッシング耐性 MFA・ハードウェア認証） | L3 | FIDO2/パスキー等のフィッシング耐性 MFA を ID Token クレーム（`amr`/`acr`）でアプリ側でも強制検証 | **L3ギャップ（将来課題）** | 現状 `oidcui.go` は `amr`/`acr` クレームを検証していない |
+| V6.5 / V6.7（フィッシング耐性 MFA・ハードウェア認証） | L3 | FIDO2/パスキー等のフィッシング耐性 MFA を ID Token クレーム（`amr`/`acr`）でアプリ側でも強制検証 | **充足（任意設定・IdP 構成前提）** | `oidc.required_amr`（例: `["mfa", "fido"]`）および `oidc.required_acr` による ID Token クレーム強制検証を `oidcui.go` に実装済み。なお Entra ID v2.0 エンドポイントではデフォルトで `amr`/`acr` が送出されないため、IdP 側で該当クレーム送出（Optional Claims / 認証コンテキスト構成等）を確認した上で有効化すること（未送出時は fail-closed で 403 拒否） |
 
 ### V7: Session Management
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
@@ -116,7 +116,7 @@
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
 |---|---|---|---|---|
 | V9.1 / V9.2（署名・アルゴリズム・クレーム検証） | L1/L2 | 実績あるライブラリによる JWKS 署名検証、`iss`/`aud`/`exp` 検証、`none` 拒否 | **充足** | `github.com/coreos/go-oidc/v3` に全面委譲 |
-| V9.2（厳格トークン鮮度・クレーム制約） | L3 | `auth_time` 鮮度・`acr`/`amr`・`tid` テナント限定クレーム検証 | **L3ギャップ（将来課題）** | 単一テナント `issuer_url` で限定されるが、明示的 `tid`/`acr`/`amr` 検証は未実装 |
+| V9.2（厳格トークン鮮度・クレーム制約） | L3 | `auth_time` 鮮度・`acr`/`amr`・`tid` テナント限定クレーム検証 | **一部充足** | `oidc.allowed_tenant_ids`（`tid`）・`oidc.required_amr`・`oidc.required_acr` の検証を実装済み（`auth_time` 鮮度検証は将来課題） |
 
 ### V10: OAuth and OIDC
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |
@@ -163,7 +163,7 @@
 | V16.2 / V16.4（構造化ログ・ログ改ざん検知・機微情報除外） | L2 | JSON 構造化ログ（CRLF インジェクション耐性）、トークン非出力、層 2 ファイル SHA-256 突合、Fail-Closed | **充足** | `audit.go` で実装済み |
 | V16.3（セキュリティイベント網羅） | L2 | 認証成功/失敗、認可拒否、CSRF 拒否、OIDC ログイン失敗、セッション失効、設定変更の全記録 | **充足（改修済み）** | Data Plane 拒否・Control Plane 正常系に加え、`oidc_login_failed`, `csrf_rejected`, `session_expired`, `pat_revoke_denied`, `auth_rate_limited`, `unsupported_media_type`, `guardrail_blocked`, `deployment_cooldown`, `deployment_recovered` を記録（ガードレール発動時はルール名のみ記録し秘密値非出力） |
 | V16.5（安全なエラーハンドリング・Panic 保護） | L1/L2 | 内部詳細やスタックトレースをクライアントに露出せず、汎用エラーを返却 | **充足（改修済み）** | `SecurityMiddleware` で panic を安全に捕捉し、`http_panic` Control Plane ログ記録＋汎用 `500` JSON を返却（`http.ErrAbortHandler` は透過） |
-| V16.4（ログの暗号学的完全性チェーン・耐改ざん転送） | L3 | 層 1 ログエントリ間の HMAC/ハッシュチェーン、プロキシから WORM/SIEM への直接 mTLS 転送 | **L3ギャップ（将来課題）** | 現状は Fluent Bit 等のローカルエージェント経由転送と層 2 ファイル単位 SHA-256 |
+| V16.4（ログの暗号学的完全性チェーン・耐改ざん転送） | L3 | 層 1 ログエントリ間の HMAC/ハッシュチェーン、プロキシから WORM/SIEM への直接 mTLS 転送 | **一部充足** | 任意の層 1 SHA-256 / HMAC-SHA256 ハッシュチェーン（`audit.enable_hash_chain` / `chain_hmac_key_env`、起動・再起動前プリフライトは `foundry-proxy validate --config <config.json> --check-secrets` で 16 バイト以上の鍵存在を事前検査可能。`SIGHUP` ではキー失効等のリロード可能設定を阻害せず適用し、`audit` 変更がある場合は `config_reload` を `partial` 警告で記録してプロセス再起動を促す）および層 1/層 2 突合検証 CLI（`foundry-proxy audit-verify`）を実装済み。ハッシュチェーンはプロセス起動単位（`chain_session_id` 付き）で独立生成され、デフォルトでは単一プロセス分の連続チェーンを厳格検証する。再起動や HMAC 鍵ローテーションをまたぐ結合ログ・共有スプールに対する `--check-orphans` 検証では、対象スプールに対応する全ログ範囲を指定し `--allow-chain-restart` と複数の `--chain-hmac-key-env`（各セッション開始時に鍵を確定し同一セッション内では単一鍵に固定検証）を併用可能。なお、非チェーン→チェーン有効（または SHA-256→HMAC-SHA256）の移行区間を含む共有スプールでは、チェーン欠落改ざんを見逃さないため `--verify-chain` は全行チェーン必須を維持しており、全期間ログに対する `--spool-dir --check-orphans`（層 2 突合・孤立ファイル検証）とチェーン有効区間に対する `--verify-chain` の 2 段階検証（または移行境界でのスプール分離）を行う運用とする（セッション境界の末尾切り捨て検知には各プロセス最終ハッシュの外部保全が必要）。WORM/SIEM への直接 mTLS 転送は将来課題 |
 
 ### V17: WebRTC
 | ASVS 項目 | Level | 要件概要 | ステータス | 実装・根拠 / ギャップ詳細 |

@@ -33,9 +33,21 @@ func FuzzParseRetryAfter(f *testing.F) {
 			if secs > maxRetryAfterSeconds && d != maxRetryAfterDuration {
 				t.Fatalf("ParseRetryAfter(%q) = %v, want clamp %v", val, d, maxRetryAfterDuration)
 			}
-		} else if errors.Is(err, strconv.ErrRange) && isNonNegativeDecimal(trimmed) {
-			if d != maxRetryAfterDuration {
-				t.Fatalf("ParseRetryAfter(%q) = %v, want clamp %v", val, d, maxRetryAfterDuration)
+		} else if errors.Is(err, strconv.ErrRange) {
+			digits := strings.TrimPrefix(trimmed, "+")
+			allDigits := len(digits) > 0
+			for i := 0; i < len(digits); i++ {
+				if digits[i] < '0' || digits[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				if d != maxRetryAfterDuration {
+					t.Fatalf("ParseRetryAfter(%q) = %v, want clamp %v", val, d, maxRetryAfterDuration)
+				}
+			} else if d != 0 {
+				t.Fatalf("ParseRetryAfter(%q) = %v, want 0 for non-digit or negative overflow", val, d)
 			}
 		}
 	})

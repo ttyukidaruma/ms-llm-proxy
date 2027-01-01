@@ -12,6 +12,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"ms-llm-proxy/internal/filelock"
 )
 
 const nanoUSDPerUSD = 1_000_000_000
@@ -69,12 +71,27 @@ type diskFormat struct {
 	Users   []UserUsage `json:"users"`
 }
 
-// Tracker tracks per-user monthly and daily LLM spending with optional atomic JSON persistence.
+type pendingDelta struct {
+	userID           string
+	model            string
+	now              time.Time
+	loc              *time.Location
+	monthKey         string
+	dayKey           string
+	promptTokens     int64
+	cachedTokens     int64
+	completionTokens int64
+	costNanoUSD      int64
+}
+
+// Tracker tracks per-user monthly and daily LLM spending with optional atomic JSON persistence
+// and cross-process advisory file locking.
 type Tracker struct {
 	path string
 
-	mu    sync.RWMutex
-	users map[string]*UserUsage
+	mu      sync.RWMutex
+	users   map[string]*UserUsage
+	pending []pendingDelta
 }
 
 // Open initializes a Tracker. If path is empty, tracking is kept in memory only.
@@ -94,30 +111,54 @@ func Open(path string) (*Tracker, error) {
 		return nil, fmt.Errorf("create budget store dir %q: %w", dir, err)
 	}
 
-	data, err := os.ReadFile(path)
+	err := filelock.WithShared(t.lockPath(), func() error {
+		users, exists, rErr := t.readDiskLocked()
+		if rErr != nil {
+			return rErr
+		}
+		if exists {
+			t.users = users
+		}
+		return nil
+	})
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return t, nil
-		}
-		return nil, fmt.Errorf("read budget store %q: %w", path, err)
-	}
-
-	if len(data) > 0 {
-		var df diskFormat
-		if err := json.Unmarshal(data, &df); err != nil {
-			return nil, fmt.Errorf("parse budget store %q: %w", path, err)
-		}
-		for i := range df.Users {
-			u := df.Users[i]
-			if u.UserID == "" {
-				continue
-			}
-			cp := u
-			t.users[u.UserID] = &cp
-		}
+		return nil, err
 	}
 
 	return t, nil
+}
+
+// Path returns the configured budget store path (empty if in-memory or nil).
+func (t *Tracker) Path() string {
+	if t == nil {
+		return ""
+	}
+	return t.path
+}
+
+// Reload reloads the budget ledger from disk while holding both the in-process write lock
+// and the cross-process file lock. If reading or parsing fails, the previous in-memory
+// usage records remain intact.
+func (t *Tracker) Reload() error {
+	if t == nil || t.path == "" {
+		return nil
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return filelock.WithShared(t.lockPath(), func() error {
+		next, exists, err := t.readDiskLocked()
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return nil
+		}
+		applyPendingDeltas(next, t.pending)
+		t.users = next
+		return nil
+	})
 }
 
 // CalculateCostNanoUSD computes request cost in nano-USD (1 USD = 1e9 nano-USD).
@@ -227,7 +268,7 @@ func (t *Tracker) Record(
 }
 
 // RecordForModel adds a completed request's token counts and cost to userID's active period totals
-// and optional per-model breakdown, then persists the store if configured.
+// and optional per-model breakdown, coordinating with concurrent disk writers when backed by disk.
 func (t *Tracker) RecordForModel(
 	userID, model string,
 	now time.Time,
@@ -268,14 +309,88 @@ func (t *Tracker) RecordForModel(
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	u, ok := t.users[userID]
+	if t.path == "" {
+		snap := applyUsageDelta(t.users, userID, model, now, loc, monthKey, dayKey, promptTokens, cachedTokens, completionTokens, costNanoUSD)
+		return snap, nil
+	}
+
+	cur := pendingDelta{
+		userID:           userID,
+		model:            model,
+		now:              now,
+		loc:              loc,
+		monthKey:         monthKey,
+		dayKey:           dayKey,
+		promptTokens:     promptTokens,
+		cachedTokens:     cachedTokens,
+		completionTokens: completionTokens,
+		costNanoUSD:      costNanoUSD,
+	}
+
+	var snap Snapshot
+	callbackRan := false
+	err := filelock.WithExclusive(t.lockPath(), func() error {
+		callbackRan = true
+		next, exists, rErr := t.readDiskLocked()
+		if rErr != nil {
+			// Keep in-memory quota enforcement accurate and retain delta for disk reconciliation.
+			t.pending = append(t.pending, cur)
+			snap = applyUsageDelta(t.users, userID, model, now, loc, monthKey, dayKey, promptTokens, cachedTokens, completionTokens, costNanoUSD)
+			return rErr
+		}
+		if !exists {
+			if len(t.pending) == 0 {
+				next = cloneUsersMap(t.users)
+			} else {
+				next = make(map[string]*UserUsage)
+				applyPendingDeltas(next, t.pending)
+			}
+		} else {
+			applyPendingDeltas(next, t.pending)
+		}
+		snap = applyUsageDelta(next, userID, model, now, loc, monthKey, dayKey, promptTokens, cachedTokens, completionTokens, costNanoUSD)
+		t.users = next
+		if wErr := t.writeUsersLocked(next); wErr != nil {
+			t.pending = append(t.pending, cur)
+			return wErr
+		}
+		t.pending = nil
+		return nil
+	})
+	if err != nil {
+		if !callbackRan {
+			// Lock acquisition itself failed before the callback ran: still retain usage in memory
+			// and queue it for reconciliation once storage/locking recovers.
+			t.pending = append(t.pending, cur)
+			snap = applyUsageDelta(t.users, userID, model, now, loc, monthKey, dayKey, promptTokens, cachedTokens, completionTokens, costNanoUSD)
+		}
+		return snap, err
+	}
+	return snap, nil
+}
+
+func applyPendingDeltas(users map[string]*UserUsage, deltas []pendingDelta) {
+	for _, d := range deltas {
+		applyUsageDelta(users, d.userID, d.model, d.now, d.loc, d.monthKey, d.dayKey, d.promptTokens, d.cachedTokens, d.completionTokens, d.costNanoUSD)
+	}
+}
+
+func applyUsageDelta(
+	users map[string]*UserUsage,
+	userID, model string,
+	now time.Time,
+	loc *time.Location,
+	monthKey, dayKey string,
+	promptTokens, cachedTokens, completionTokens, costNanoUSD int64,
+) Snapshot {
+	u, ok := users[userID]
 	if !ok {
 		u = &UserUsage{
 			UserID:   userID,
 			MonthKey: monthKey,
 			DayKey:   dayKey,
 		}
-		t.users[userID] = u
+		users[userID] = u
 	}
 
 	if u.MonthKey != monthKey {
@@ -314,7 +429,7 @@ func (t *Tracker) RecordForModel(
 		u.ByModel[model] = mu
 	}
 
-	snap := Snapshot{
+	return Snapshot{
 		UserID:           userID,
 		MonthKey:         monthKey,
 		DayKey:           dayKey,
@@ -327,14 +442,6 @@ func (t *Tracker) RecordForModel(
 		RequestCount:     u.RequestCount,
 		ByModel:          snapshotModelBreakdown(u.ByModel),
 	}
-
-	if t.path == "" {
-		return snap, nil
-	}
-	if err := t.saveLocked(); err != nil {
-		return snap, err
-	}
-	return snap, nil
 }
 
 // GetSnapshot returns the user's current period usage and limits without mutating state.
@@ -377,16 +484,165 @@ func (t *Tracker) GetSnapshot(userID string, now time.Time, loc *time.Location, 
 	return snap
 }
 
-func (t *Tracker) saveLocked() error {
-	list := make([]UserUsage, 0, len(t.users))
+// ListAll returns current-period snapshots for all tracked users, sorted by user_id.
+func (t *Tracker) ListAll(now time.Time, loc *time.Location) []Snapshot {
+	if t == nil {
+		return nil
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	nowLocal := now.In(loc)
+	monthKey := nowLocal.Format("2006-01")
+	dayKey := nowLocal.Format("2006-01-02")
+
+	t.mu.RLock()
+	out := make([]Snapshot, 0, len(t.users))
 	for _, u := range t.users {
-		cp := *u
-		if len(u.ByModel) > 0 {
-			cp.ByModel = make(map[string]ModelUsage, len(u.ByModel))
-			for k, v := range u.ByModel {
-				v.MonthlySpentUSD = 0 // omit derived float on disk; stored via monthly_nano_usd
-				cp.ByModel[k] = v
+		snap := Snapshot{
+			UserID:   u.UserID,
+			MonthKey: monthKey,
+			DayKey:   dayKey,
+			Timezone: loc.String(),
+		}
+		if u.MonthKey == monthKey {
+			snap.MonthlySpentUSD = NanoUSDToUSD(u.MonthlyNanoUSD)
+			snap.PromptTokens = u.PromptTokens
+			snap.CachedTokens = u.CachedTokens
+			snap.CompletionTokens = u.CompletionTokens
+			snap.RequestCount = u.RequestCount
+			snap.ByModel = snapshotModelBreakdown(u.ByModel)
+		}
+		if u.DayKey == dayKey {
+			snap.DailySpentUSD = NanoUSDToUSD(u.DailyNanoUSD)
+		}
+		out = append(out, snap)
+	}
+	t.mu.RUnlock()
+
+	slices.SortFunc(out, func(a, b Snapshot) int {
+		if a.UserID < b.UserID {
+			return -1
+		}
+		if a.UserID > b.UserID {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+// ResetUser resets a user's spend accumulator for period ("daily", "monthly", or "all")
+// and persists the change atomically while preserving concurrent updates for other users.
+func (t *Tracker) ResetUser(userID, period string) (bool, error) {
+	if t == nil || userID == "" {
+		return false, nil
+	}
+	switch period {
+	case "daily", "monthly", "all":
+	default:
+		return false, fmt.Errorf("invalid reset period %q (must be daily, monthly, or all)", period)
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.path == "" {
+		u, ok := t.users[userID]
+		if !ok {
+			return false, nil
+		}
+		applyUserReset(u, period)
+		return true, nil
+	}
+
+	var found bool
+	err := filelock.WithExclusive(t.lockPath(), func() error {
+		next, exists, rErr := t.readDiskLocked()
+		if rErr != nil {
+			return rErr
+		}
+		if !exists {
+			next = cloneUsersMap(t.users)
+		}
+		u, ok := next[userID]
+		if !ok {
+			t.users = next
+			return nil
+		}
+		applyUserReset(u, period)
+		if wErr := t.writeUsersLocked(next); wErr != nil {
+			return wErr
+		}
+		t.users = next
+		found = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return found, nil
+}
+
+func applyUserReset(u *UserUsage, period string) {
+	switch period {
+	case "daily":
+		u.DailyNanoUSD = 0
+	case "monthly":
+		u.MonthlyNanoUSD = 0
+		u.PromptTokens = 0
+		u.CachedTokens = 0
+		u.CompletionTokens = 0
+		u.RequestCount = 0
+		u.ByModel = nil
+	case "all":
+		u.DailyNanoUSD = 0
+		u.MonthlyNanoUSD = 0
+		u.PromptTokens = 0
+		u.CachedTokens = 0
+		u.CompletionTokens = 0
+		u.RequestCount = 0
+		u.ByModel = nil
+	}
+	u.UpdatedAt = time.Now().UTC()
+}
+
+func (t *Tracker) lockPath() string {
+	return t.path + ".lock"
+}
+
+func (t *Tracker) readDiskLocked() (map[string]*UserUsage, bool, error) {
+	data, err := os.ReadFile(t.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("read budget store %q: %w", t.path, err)
+	}
+	users := make(map[string]*UserUsage)
+	if len(data) > 0 {
+		var df diskFormat
+		if err := json.Unmarshal(data, &df); err != nil {
+			return nil, false, fmt.Errorf("parse budget store %q: %w", t.path, err)
+		}
+		for i := range df.Users {
+			u := df.Users[i]
+			if u.UserID == "" {
+				continue
 			}
+			users[u.UserID] = cloneUserUsage(&u)
+		}
+	}
+	return users, true, nil
+}
+
+func (t *Tracker) writeUsersLocked(users map[string]*UserUsage) error {
+	list := make([]UserUsage, 0, len(users))
+	for _, u := range users {
+		cp := *cloneUserUsage(u)
+		for k, v := range cp.ByModel {
+			v.MonthlySpentUSD = 0 // omit derived float on disk; stored via monthly_nano_usd
+			cp.ByModel[k] = v
 		}
 		list = append(list, cp)
 	}
@@ -442,6 +698,25 @@ func (t *Tracker) saveLocked() error {
 		return fmt.Errorf("rename budget store: %w", err)
 	}
 	return nil
+}
+
+func cloneUsersMap(src map[string]*UserUsage) map[string]*UserUsage {
+	dst := make(map[string]*UserUsage, len(src))
+	for k, u := range src {
+		dst[k] = cloneUserUsage(u)
+	}
+	return dst
+}
+
+func cloneUserUsage(u *UserUsage) *UserUsage {
+	cp := *u
+	if len(u.ByModel) > 0 {
+		cp.ByModel = make(map[string]ModelUsage, len(u.ByModel))
+		for k, v := range u.ByModel {
+			cp.ByModel[k] = v
+		}
+	}
+	return &cp
 }
 
 func snapshotModelBreakdown(byModel map[string]ModelUsage) []ModelUsage {

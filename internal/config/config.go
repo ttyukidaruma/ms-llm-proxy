@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -104,6 +105,7 @@ type ServerConfig struct {
 	StreamIdleTimeoutSec             int       `json:"stream_idle_timeout_sec"`
 	AuthFailureRPM                   int       `json:"auth_failure_rpm,omitempty"`
 	MaxTokensCap                     int       `json:"max_tokens_cap,omitempty"`
+	TrustedProxies                   []string  `json:"trusted_proxies,omitempty"`
 }
 
 // TLSConfig configures server-side TLS and optional mTLS.
@@ -142,6 +144,7 @@ type ModelTarget struct {
 	Endpoint                string `json:"endpoint,omitempty"`
 	APIStyle                string `json:"api_style,omitempty"`
 	APIVersion              string `json:"api_version,omitempty"`
+	APIKeyEnv               string `json:"api_key_env,omitempty"`
 	ManagedIdentityResource string `json:"managed_identity_resource,omitempty"`
 	Weight                  int    `json:"weight,omitempty"`
 	Priority                int    `json:"priority,omitempty"`
@@ -153,6 +156,7 @@ type ModelMapping struct {
 	Endpoint                string         `json:"endpoint,omitempty"`
 	APIStyle                string         `json:"api_style,omitempty"`
 	APIVersion              string         `json:"api_version,omitempty"`
+	APIKeyEnv               string         `json:"api_key_env,omitempty"`
 	ManagedIdentityResource string         `json:"managed_identity_resource,omitempty"`
 	Targets                 []ModelTarget  `json:"targets,omitempty"`
 	FallbackModels          []string       `json:"fallback_models,omitempty"`
@@ -175,6 +179,7 @@ type ResolvedModelRoute struct {
 	APIStyle                string
 	APIVersion              string
 	ExplicitAPIVersion      string
+	APIKeyEnv               string
 	ManagedIdentityResource string
 	Weight                  int
 	Priority                int
@@ -196,7 +201,14 @@ type AuditConfig struct {
 	QueueWaitTimeoutSec  int    `json:"queue_wait_timeout_sec"`
 	MinFreeBytes         uint64 `json:"min_free_bytes"`
 	MaxConsecutiveErrors int    `json:"max_consecutive_errors"`
+	EnableHashChain      bool   `json:"enable_hash_chain,omitempty"`
+	ChainHMACKeyEnv      string `json:"chain_hmac_key_env,omitempty"`
+	RetentionDays        int    `json:"retention_days,omitempty"`
 }
+
+// MaxAuditRetentionDays caps audit.retention_days so calendar arithmetic cannot overflow
+// and produce a future cutoff timestamp.
+const MaxAuditRetentionDays = 36500
 
 // OIDCConfig configures Entra ID OIDC login and self-service PAT management.
 type OIDCConfig struct {
@@ -210,12 +222,16 @@ type OIDCConfig struct {
 	SessionMaxLifetimeMin        int      `json:"session_max_lifetime_min,omitempty"`
 	PATStorePath                 string   `json:"pat_store_path"`
 	PATMaxTTLDays                int      `json:"pat_max_ttl_days"`
+	MaxPATsPerUser               *int     `json:"max_pats_per_user,omitempty"`
 	DefaultRPMLimit              int      `json:"default_rpm_limit"`
 	DefaultTPMLimit              int      `json:"default_tpm_limit,omitempty"`
 	DefaultMaxConcurrentRequests int      `json:"default_max_concurrent_requests"`
 	DefaultAllowedModels         []string `json:"default_allowed_models"`
 	DefaultMonthlyBudgetUSD      *float64 `json:"default_monthly_budget_usd,omitempty"`
 	DefaultDailyBudgetUSD        *float64 `json:"default_daily_budget_usd,omitempty"`
+	AllowedTenantIDs             []string `json:"allowed_tenant_ids,omitempty"`
+	RequiredAMR                  []string `json:"required_amr,omitempty"`
+	RequiredACR                  []string `json:"required_acr,omitempty"`
 }
 
 // UserConfig defines a statically configured user and their keys/quotas.
@@ -373,6 +389,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.MaxTokensCap < 0 {
 		errs = append(errs, errors.New("server.max_tokens_cap must be >= 0"))
+	}
+	for i, raw := range c.Server.TrustedProxies {
+		if err := validateIPOrCIDR(raw); err != nil {
+			errs = append(errs, fmt.Errorf("server.trusted_proxies[%d]: %w", i, err))
+		}
 	}
 	if c.Server.TLS.MinVersion != "1.2" && c.Server.TLS.MinVersion != "1.3" {
 		errs = append(errs, fmt.Errorf("server.tls.min_version must be '1.2' or '1.3', got %q", c.Server.TLS.MinVersion))
@@ -610,6 +631,9 @@ func (c *Config) Validate() error {
 	if c.Audit.EnablePayloadCapture && strings.TrimSpace(c.Audit.PayloadSpoolDir) == "" {
 		errs = append(errs, errors.New("audit.payload_spool_dir is required when audit.enable_payload_capture is true"))
 	}
+	if c.Audit.RetentionDays < 0 || c.Audit.RetentionDays > MaxAuditRetentionDays {
+		errs = append(errs, fmt.Errorf("audit.retention_days must be between 0 and %d", MaxAuditRetentionDays))
+	}
 
 	if _, err := time.LoadLocation(c.Budget.Timezone); err != nil {
 		errs = append(errs, fmt.Errorf("budget.timezone invalid %q: %w", c.Budget.Timezone, err))
@@ -624,6 +648,9 @@ func (c *Config) Validate() error {
 	if c.OIDC.SessionIdleTimeoutMin > c.OIDC.SessionMaxLifetimeMin {
 		errs = append(errs, fmt.Errorf("oidc.session_idle_timeout_min (%d) must be <= oidc.session_max_lifetime_min (%d)", c.OIDC.SessionIdleTimeoutMin, c.OIDC.SessionMaxLifetimeMin))
 	}
+	if c.OIDC.MaxPATsPerUser != nil && *c.OIDC.MaxPATsPerUser < 0 {
+		errs = append(errs, errors.New("oidc.max_pats_per_user must be >= 0"))
+	}
 
 	if c.OIDC.DefaultTPMLimit < 0 {
 		errs = append(errs, errors.New("oidc.default_tpm_limit must be >= 0"))
@@ -636,6 +663,21 @@ func (c *Config) Validate() error {
 	if c.OIDC.DefaultDailyBudgetUSD != nil {
 		if err := validateNonNegativeAmount(*c.OIDC.DefaultDailyBudgetUSD); err != nil {
 			errs = append(errs, fmt.Errorf("oidc.default_daily_budget_usd %w", err))
+		}
+	}
+	for i, tid := range c.OIDC.AllowedTenantIDs {
+		if strings.TrimSpace(tid) == "" {
+			errs = append(errs, fmt.Errorf("oidc.allowed_tenant_ids[%d] must not be empty", i))
+		}
+	}
+	for i, amr := range c.OIDC.RequiredAMR {
+		if strings.TrimSpace(amr) == "" {
+			errs = append(errs, fmt.Errorf("oidc.required_amr[%d] must not be empty", i))
+		}
+	}
+	for i, acr := range c.OIDC.RequiredACR {
+		if strings.TrimSpace(acr) == "" {
+			errs = append(errs, fmt.Errorf("oidc.required_acr[%d] must not be empty", i))
 		}
 	}
 
@@ -797,6 +839,13 @@ func (c *Config) ResolveModelTargets(model string) ([]ResolvedModelRoute, string
 		if miRes == "" {
 			miRes = c.Foundry.Auth.ManagedIdentityResource
 		}
+		apiKeyEnv := strings.TrimSpace(tgt.APIKeyEnv)
+		if apiKeyEnv == "" {
+			apiKeyEnv = strings.TrimSpace(m.APIKeyEnv)
+		}
+		if apiKeyEnv == "" {
+			apiKeyEnv = strings.TrimSpace(c.Foundry.Auth.APIKeyEnv)
+		}
 		weight := tgt.Weight
 		if weight <= 0 {
 			weight = 1
@@ -819,6 +868,7 @@ func (c *Config) ResolveModelTargets(model string) ([]ResolvedModelRoute, string
 			APIStyle:                style,
 			APIVersion:              ver,
 			ExplicitAPIVersion:      explicitVer,
+			APIKeyEnv:               apiKeyEnv,
 			ManagedIdentityResource: miRes,
 			Weight:                  weight,
 			Priority:                tgt.Priority,
@@ -844,11 +894,47 @@ func (c *Config) ResolveModelTargets(model string) ([]ResolvedModelRoute, string
 		Endpoint:                m.Endpoint,
 		APIStyle:                m.APIStyle,
 		APIVersion:              m.APIVersion,
+		APIKeyEnv:               m.APIKeyEnv,
 		ManagedIdentityResource: m.ManagedIdentityResource,
 		Weight:                  1,
 		Priority:                0,
 	}
 	return []ResolvedModelRoute{buildRoute(0, single)}, canonical, true
+}
+
+// AllAPIKeyEnvs returns the sorted, deduplicated list of secret env/credential names
+// actively referenced by foundry.auth.api_key_env and resolved model routes.
+func (c *Config) AllAPIKeyEnvs() []string {
+	if c == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			seen[v] = struct{}{}
+		}
+	}
+	add(c.Foundry.Auth.APIKeyEnv)
+	for _, m := range c.Foundry.ModelMappings {
+		if len(m.Targets) == 0 {
+			add(m.APIKeyEnv)
+			continue
+		}
+		for _, tgt := range m.Targets {
+			if strings.TrimSpace(tgt.APIKeyEnv) != "" {
+				add(tgt.APIKeyEnv)
+			} else {
+				add(m.APIKeyEnv)
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // FallbackModelsFor returns the ordered list of configured fallback models for canonicalModel.
@@ -909,7 +995,9 @@ func isProtectedRequestParam(p string) bool {
 func isValidBuiltinGuardrail(name string) bool {
 	switch name {
 	case "private_key", "proxy_pat", "aws_access_key", "github_token",
-		"azure_connection_string", "openai_api_key", "email", "credit_card":
+		"azure_connection_string", "azure_sas_token", "openai_api_key",
+		"jwt", "slack_token", "google_api_key",
+		"email", "credit_card", "jp_my_number":
 		return true
 	default:
 		return false
@@ -982,6 +1070,15 @@ func (c *Config) ResolveUserBudget(userID string, isOIDC bool) (monthlyUSD, dail
 	return monthlyUSD, dailyUSD
 }
 
+// EffectiveMaxPATsPerUser returns the maximum number of active PATs allowed per user.
+// Defaults to 20 when omitted; explicit 0 means unlimited.
+func (o *OIDCConfig) EffectiveMaxPATsPerUser() int {
+	if o == nil || o.MaxPATsPerUser == nil {
+		return 20
+	}
+	return *o.MaxPATsPerUser
+}
+
 // BudgetLocation returns the configured timezone location for budget period resets (default UTC).
 func (c *Config) BudgetLocation() *time.Location {
 	if c == nil || strings.TrimSpace(c.Budget.Timezone) == "" {
@@ -1014,6 +1111,54 @@ func isValidSHA256Hex(s string) bool {
 	}
 	_, err := hex.DecodeString(s)
 	return err == nil
+}
+
+// ParseTrustedProxyPrefix parses a single IP address or CIDR entry for server.trusted_proxies
+// into a canonical, valid netip.Prefix. IPv4-mapped IPv6 addresses and CIDRs (with prefix >= 96)
+// are unmapped to IPv4; IPv4-mapped IPv6 CIDRs with prefix length < 96 are rejected so validation
+// and runtime normalization never diverge or produce invalid prefixes.
+func ParseTrustedProxyPrefix(raw string) (netip.Prefix, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Prefix{}, errors.New("must not be empty")
+	}
+	if strings.Contains(s, "/") {
+		pfx, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q: %w", raw, err)
+		}
+		addr := pfx.Addr()
+		bits := pfx.Bits()
+		if addr.Is4In6() {
+			if bits < 96 {
+				return netip.Prefix{}, fmt.Errorf("invalid IPv4-mapped IPv6 CIDR %q: prefix length must be >= 96", raw)
+			}
+			addr = addr.Unmap()
+			bits -= 96
+		} else {
+			addr = addr.WithZone("")
+		}
+		norm := netip.PrefixFrom(addr, bits).Masked()
+		if !norm.IsValid() {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q", raw)
+		}
+		return norm, nil
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid IP %q: %w", raw, err)
+	}
+	addr = addr.WithZone("").Unmap()
+	norm := netip.PrefixFrom(addr, addr.BitLen())
+	if !norm.IsValid() {
+		return netip.Prefix{}, fmt.Errorf("invalid IP %q", raw)
+	}
+	return norm, nil
+}
+
+func validateIPOrCIDR(raw string) error {
+	_, err := ParseTrustedProxyPrefix(raw)
+	return err
 }
 
 func validateHTTPURL(raw string) error {

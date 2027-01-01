@@ -433,9 +433,7 @@ const (
 )
 
 func isNonNegativeDecimal(s string) bool {
-	if strings.HasPrefix(s, "+") {
-		s = s[1:]
-	}
+	s = strings.TrimPrefix(s, "+")
 	if len(s) == 0 {
 		return false
 	}

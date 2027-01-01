@@ -3,6 +3,7 @@ package audit
 import (
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -119,6 +121,8 @@ type DataPlaneEntry struct {
 	StatusCode         int
 	Outcome            string
 	LatencyMS          int64
+	HasUpstreamTTFB    bool
+	UpstreamTTFBMS     int64
 	PromptTokens       int64
 	CachedPromptTokens int64
 	CompletionTokens   int64
@@ -146,6 +150,7 @@ type PayloadRecord struct {
 	KeyID             string              `json:"key_id"`
 	EndpointPath      string              `json:"endpoint_path"`
 	ModelRequested    string              `json:"model_requested"`
+	ModelServed       string              `json:"model_served,omitempty"`
 	ModelDeployment   string              `json:"model_deployment"`
 	RequestHeaders    map[string][]string `json:"request_headers,omitempty"`
 	RequestBody       string              `json:"request_body"`
@@ -167,6 +172,7 @@ type Logger struct {
 	queue        chan job
 	wg           sync.WaitGroup
 	queueMu      sync.RWMutex
+	spoolMu      sync.RWMutex
 	closed       bool
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
@@ -176,14 +182,54 @@ type Logger struct {
 	consecutiveErrors int
 	droppedCount      atomic.Int64
 
+	chainMu        sync.Mutex
+	chainSessionID string
+	chainSeq       uint64
+	chainPrevHash  string
+	chainHMACKey   []byte
+
 	// Injectable for deterministic testing of disk-full conditions.
 	freeBytesFn func(dir string) (uint64, error)
+}
+
+// GenesisChainHash is the initial previous-hash value for sequence 1 in a Layer 1 hash chain.
+const GenesisChainHash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// MinChainHMACKeyBytes is the minimum allowed length in bytes for an audit chain HMAC key.
+const MinChainHMACKeyBytes = 16
+
+// LoadChainHMACKey loads and validates the audit chain HMAC secret from systemd credentials or env.
+func LoadChainHMACKey(envName string) ([]byte, error) {
+	secret, err := config.LoadSecret(envName)
+	if err != nil {
+		return nil, fmt.Errorf("load audit chain HMAC key (%s): %w", envName, err)
+	}
+	if len(secret) < MinChainHMACKeyBytes {
+		return nil, fmt.Errorf("audit chain HMAC key (%s) must be at least %d bytes", envName, MinChainHMACKeyBytes)
+	}
+	return []byte(secret), nil
 }
 
 // New creates and starts a 2-tier Audit Logger.
 func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	}
+	var hmacKey []byte
+	var chainSessionID string
+	if cfg.EnableHashChain {
+		var sb [16]byte
+		if _, err := rand.Read(sb[:]); err != nil {
+			return nil, fmt.Errorf("generate audit chain session ID: %w", err)
+		}
+		chainSessionID = hex.EncodeToString(sb[:])
+		if strings.TrimSpace(cfg.ChainHMACKeyEnv) != "" {
+			var err error
+			hmacKey, err = LoadChainHMACKey(cfg.ChainHMACKeyEnv)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if cfg.EnablePayloadCapture {
 		if err := os.MkdirAll(cfg.PayloadSpoolDir, 0o700); err != nil {
@@ -205,11 +251,14 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 	}
 
 	l := &Logger{
-		cfg:         cfg,
-		slog:        logger,
-		queue:       make(chan job, qSize),
-		shutdownCh:  make(chan struct{}),
-		freeBytesFn: defaultFreeBytes,
+		cfg:            cfg,
+		slog:           logger,
+		queue:          make(chan job, qSize),
+		shutdownCh:     make(chan struct{}),
+		chainSessionID: chainSessionID,
+		chainPrevHash:  GenesisChainHash,
+		chainHMACKey:   hmacKey,
+		freeBytesFn:    defaultFreeBytes,
 	}
 
 	if cfg.EnablePayloadCapture && cfg.FailureMode != config.FailureModeStrictFailClosed {
@@ -219,7 +268,17 @@ func New(cfg config.AuditConfig, logger *slog.Logger) (*Logger, error) {
 		}
 	}
 
+	if cfg.EnablePayloadCapture && cfg.RetentionDays > 0 {
+		l.wg.Add(1)
+		go l.retentionLoop()
+	}
+
 	return l, nil
+}
+
+// Config returns the startup AuditConfig used by this Logger.
+func (l *Logger) Config() config.AuditConfig {
+	return l.cfg
 }
 
 // SetFreeBytesFunc overrides free-space detection (intended for tests).
@@ -254,6 +313,201 @@ func (l *Logger) IsHealthy() bool {
 // DroppedCount returns the number of dropped Layer 2 payloads since startup.
 func (l *Logger) DroppedCount() int64 {
 	return l.droppedCount.Load()
+}
+
+// QueueLength returns the current number of buffered Layer 2 audit jobs waiting for persistence.
+func (l *Logger) QueueLength() int {
+	if l == nil {
+		return 0
+	}
+	return len(l.queue)
+}
+
+// QueueCapacity returns the configured capacity of the Layer 2 async audit queue.
+func (l *Logger) QueueCapacity() int {
+	if l == nil {
+		return 0
+	}
+	return cap(l.queue)
+}
+
+// SpoolFreeBytes returns the available bytes on the Layer 2 spool filesystem when payload capture is enabled.
+func (l *Logger) SpoolFreeBytes() (uint64, bool) {
+	if l == nil || !l.cfg.EnablePayloadCapture || strings.TrimSpace(l.cfg.PayloadSpoolDir) == "" {
+		return 0, false
+	}
+	l.healthMu.Lock()
+	fn := l.freeBytesFn
+	l.healthMu.Unlock()
+	if fn == nil {
+		return 0, false
+	}
+	free, err := fn(l.cfg.PayloadSpoolDir)
+	if err != nil {
+		return 0, false
+	}
+	return free, true
+}
+
+func (l *Logger) isShuttingDown() bool {
+	if l == nil || l.shutdownCh == nil {
+		return false
+	}
+	select {
+	case <-l.shutdownCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// PruneExpired removes Layer 2 spool YYYY/MM/DD date directories strictly older than
+// audit.retention_days relative to now (UTC). When retention_days <= 0, no files are deleted.
+func (l *Logger) PruneExpired(now time.Time) (int, error) {
+	if l == nil || !l.cfg.EnablePayloadCapture || l.cfg.RetentionDays <= 0 || strings.TrimSpace(l.cfg.PayloadSpoolDir) == "" {
+		return 0, nil
+	}
+	if l.cfg.RetentionDays > config.MaxAuditRetentionDays {
+		return 0, fmt.Errorf("invalid audit retention_days %d (max %d)", l.cfg.RetentionDays, config.MaxAuditRetentionDays)
+	}
+
+	today := now.UTC().Truncate(24 * time.Hour)
+	cutoff := today.AddDate(0, 0, -l.cfg.RetentionDays)
+	if !cutoff.Before(today) {
+		return 0, fmt.Errorf("invalid audit retention cutoff computed for retention_days=%d", l.cfg.RetentionDays)
+	}
+
+	if l.isShuttingDown() {
+		return 0, nil
+	}
+	years, err := os.ReadDir(l.cfg.PayloadSpoolDir)
+	if err != nil {
+		return 0, fmt.Errorf("read spool dir: %w", err)
+	}
+
+	removedDirs := 0
+	var firstErr error
+	for _, yEnt := range years {
+		if l.isShuttingDown() {
+			break
+		}
+		if !yEnt.IsDir() || len(yEnt.Name()) != 4 || !isAllASCII(yEnt.Name()) {
+			continue
+		}
+		yearPath := filepath.Join(l.cfg.PayloadSpoolDir, yEnt.Name())
+		months, mErr := os.ReadDir(yearPath)
+		if mErr != nil {
+			if firstErr == nil {
+				firstErr = mErr
+			}
+			continue
+		}
+		for _, mEnt := range months {
+			if l.isShuttingDown() {
+				break
+			}
+			if !mEnt.IsDir() || len(mEnt.Name()) != 2 || !isAllASCII(mEnt.Name()) {
+				continue
+			}
+			monthNum, convErr := strconv.Atoi(mEnt.Name())
+			if convErr != nil || monthNum < 1 || monthNum > 12 {
+				continue
+			}
+			monthPath := filepath.Join(yearPath, mEnt.Name())
+			days, dErr := os.ReadDir(monthPath)
+			if dErr != nil {
+				if firstErr == nil {
+					firstErr = dErr
+				}
+				continue
+			}
+			for _, dEnt := range days {
+				if l.isShuttingDown() {
+					break
+				}
+				if !dEnt.IsDir() || len(dEnt.Name()) != 2 || !isAllASCII(dEnt.Name()) {
+					continue
+				}
+				dayTime, parseErr := time.Parse("2006/01/02", yEnt.Name()+"/"+mEnt.Name()+"/"+dEnt.Name())
+				if parseErr != nil {
+					continue
+				}
+				if dayTime.Before(cutoff) {
+					dayPath := filepath.Join(monthPath, dEnt.Name())
+					l.spoolMu.Lock()
+					var rmErr error
+					if !l.isShuttingDown() {
+						rmErr = os.RemoveAll(dayPath)
+					}
+					l.spoolMu.Unlock()
+					if l.isShuttingDown() {
+						break
+					}
+					if rmErr != nil {
+						if firstErr == nil {
+							firstErr = rmErr
+						}
+						continue
+					}
+					removedDirs++
+				}
+			}
+			if l.isShuttingDown() {
+				break
+			}
+			// Remove month dir only if completely empty, synchronized with payload writers.
+			l.spoolMu.Lock()
+			if !l.isShuttingDown() {
+				_ = os.Remove(monthPath)
+			}
+			l.spoolMu.Unlock()
+		}
+		if l.isShuttingDown() {
+			break
+		}
+		l.spoolMu.Lock()
+		if !l.isShuttingDown() {
+			_ = os.Remove(yearPath)
+		}
+		l.spoolMu.Unlock()
+	}
+
+	if removedDirs > 0 {
+		l.LogControl(slog.LevelInfo, "audit_spool_pruned", "system", "", "success",
+			fmt.Sprintf("removed_dirs=%d cutoff=%s", removedDirs, cutoff.Format("2006-01-02")))
+	}
+	return removedDirs, firstErr
+}
+
+func (l *Logger) retentionLoop() {
+	defer l.wg.Done()
+	// Run initial startup cleanup asynchronously so New() returns immediately.
+	if !l.isShuttingDown() {
+		if _, err := l.PruneExpired(time.Now().UTC()); err != nil {
+			l.LogControl(slog.LevelWarn, "audit_spool_pruned", "system", "", "error", err.Error())
+		}
+	}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.shutdownCh:
+			return
+		case now := <-ticker.C:
+			if _, err := l.PruneExpired(now.UTC()); err != nil {
+				l.LogControl(slog.LevelWarn, "audit_spool_pruned", "system", "", "error", err.Error())
+			}
+		}
+	}
+}
+
+func isAllASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 // CheckAdmission validates whether a new LLM request may proceed under the configured failure_mode.
@@ -321,14 +575,15 @@ func (l *Logger) CheckAdmission(ctx context.Context) error {
 
 // LogControl emits a Control Plane audit event to Layer 1 (slog JSON).
 func (l *Logger) LogControl(level slog.Level, action, actor, targetKeyID, result, detail string) {
-	l.slog.Log(context.Background(), level, "control_event",
+	attrs := []slog.Attr{
 		slog.String("event_type", "control_event"),
 		slog.String("action", action),
 		slog.String("actor", actor),
 		slog.String("target_key_id", targetKeyID),
 		slog.String("result", result),
 		slog.String("detail", detail),
-	)
+	}
+	l.emitRecord(level, "control_event", attrs)
 }
 
 // LogMetaOnly emits a Layer 1 Data Plane audit event without Layer 2 payload persistence
@@ -480,6 +735,9 @@ func (l *Logger) writePayloadAtomic(ts time.Time, requestID string, payload *Pay
 	} else {
 		ts = ts.UTC()
 	}
+	l.spoolMu.RLock()
+	defer l.spoolMu.RUnlock()
+
 	dateRel := filepath.Join(ts.Format("2006"), ts.Format("01"), ts.Format("02"))
 	dirPath := filepath.Join(l.cfg.PayloadSpoolDir, dateRel)
 	if err := os.MkdirAll(dirPath, 0o700); err != nil {
@@ -564,6 +822,9 @@ func (l *Logger) emitDataPlane(level slog.Level, e DataPlaneEntry) {
 		slog.String("payload_file", e.PayloadFile),
 		slog.String("payload_sha256", e.PayloadSHA256),
 	}
+	if e.HasUpstreamTTFB {
+		attrs = append(attrs, slog.Int64("upstream_ttfb_ms", e.UpstreamTTFBMS))
+	}
 	if e.ModelServed != "" && e.ModelServed != e.ModelRequested {
 		attrs = append(attrs, slog.String("model_served", e.ModelServed))
 	}
@@ -582,7 +843,68 @@ func (l *Logger) emitDataPlane(level slog.Level, e DataPlaneEntry) {
 	if e.ErrorDetail != "" {
 		attrs = append(attrs, slog.String("error_detail", e.ErrorDetail))
 	}
-	l.slog.LogAttrs(context.Background(), level, "llm_request", attrs...)
+	l.emitRecord(level, "llm_request", attrs)
+}
+
+func (l *Logger) emitRecord(level slog.Level, msg string, attrs []slog.Attr) {
+	if !l.cfg.EnableHashChain {
+		l.slog.LogAttrs(context.Background(), level, msg, attrs...)
+		return
+	}
+
+	l.chainMu.Lock()
+	defer l.chainMu.Unlock()
+
+	l.chainSeq++
+	seq := l.chainSeq
+	prev := l.chainPrevHash
+	sessionID := l.chainSessionID
+
+	fields := make(map[string]any, len(attrs)+5)
+	fields["level"] = level.String()
+	fields["msg"] = msg
+	fields["chain_session_id"] = sessionID
+	fields["chain_seq"] = seq
+	fields["chain_prev_hash"] = prev
+	for _, a := range attrs {
+		fields[a.Key] = a.Value.Any()
+	}
+
+	hashHex, err := ComputeChainHash(fields, l.chainHMACKey)
+	if err == nil {
+		l.chainPrevHash = hashHex
+		attrs = append(attrs,
+			slog.String("chain_session_id", sessionID),
+			slog.Uint64("chain_seq", seq),
+			slog.String("chain_prev_hash", prev),
+			slog.String("chain_hash", hashHex),
+		)
+	}
+	l.slog.LogAttrs(context.Background(), level, msg, attrs...)
+}
+
+// ComputeChainHash computes the deterministic SHA-256 (or HMAC-SHA256 when hmacKey is non-empty)
+// digest over canonical JSON fields of a Layer 1 audit entry, excluding transport-added "time"
+// and the "chain_hash" field itself.
+func ComputeChainHash(fields map[string]any, hmacKey []byte) (string, error) {
+	clean := make(map[string]any, len(fields))
+	for k, v := range fields {
+		if k == "time" || k == "chain_hash" {
+			continue
+		}
+		clean[k] = v
+	}
+	canonical, err := json.Marshal(clean)
+	if err != nil {
+		return "", fmt.Errorf("marshal canonical chain entry: %w", err)
+	}
+	if len(hmacKey) > 0 {
+		mac := hmac.New(sha256.New, hmacKey)
+		_, _ = mac.Write(canonical)
+		return hex.EncodeToString(mac.Sum(nil)), nil
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func (l *Logger) recordWriteError(err error) {
