@@ -1,7 +1,11 @@
 package guardrail
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -42,7 +46,7 @@ var builtinCatalog = map[string]rule{
 	},
 	"proxy_pat": {
 		name: "proxy_pat",
-		re:   regexp.MustCompile(`\bfpk_[A-Za-z0-9][A-Za-z0-9_-]{1,63}_[A-Za-z0-9_-]{20,}\b`),
+		re:   regexp.MustCompile(`\bfpk_(?:k_[^\s_"'<>]+|[^\s_"'<>]+)_[A-Za-z0-9_-]{20,}`),
 	},
 	"aws_access_key": {
 		name: "aws_access_key",
@@ -65,8 +69,9 @@ var builtinCatalog = map[string]rule{
 		re:   regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b`),
 	},
 	"jwt": {
-		name: "jwt",
-		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\b`),
+		name:      "jwt",
+		re:        regexp.MustCompile(`\be[w-z0-9_-][A-Za-z0-9_-]+\.e[w-z0-9_-][A-Za-z0-9_-]+\.[A-Za-z0-9_-]{16,}`),
+		validator: isValidJWTStructure,
 	},
 	"slack_token": {
 		name: "slack_token",
@@ -457,4 +462,40 @@ func isValidJPMyNumber(raw string) bool {
 		wantCheck = 11 - rem
 	}
 	return digits[11] == wantCheck
+}
+
+// isValidJWTStructure verifies that a candidate 3-segment JWS token has Base64URL-encoded
+// JSON object header (non-empty) and payload (including empty "{}" encoded as "e30" or
+// whitespace-formatted JSON objects such as "{ \"alg\":\"HS256\"}").
+func isValidJWTStructure(raw string) bool {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	hdr, ok := decodeJWTJSONObject(parts[0])
+	if !ok || len(hdr) == 0 {
+		return false
+	}
+	_, ok = decodeJWTJSONObject(parts[1])
+	return ok
+}
+
+func decodeJWTJSONObject(seg string) (map[string]any, bool) {
+	if len(seg) < 3 {
+		return nil, false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(seg)
+	if err != nil {
+		return nil, false
+	}
+	var obj map[string]any
+	dec := json.NewDecoder(bytes.NewReader(decoded))
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, false
+	}
+	return obj, true
 }

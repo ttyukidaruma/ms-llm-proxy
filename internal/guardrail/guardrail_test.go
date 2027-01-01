@@ -236,3 +236,45 @@ func TestGuardrailRedactRequestCopyDoesNotMutateOriginal(t *testing.T) {
 		t.Fatalf("expected redacted copy, got: %q", cpText)
 	}
 }
+
+func TestGuardrailCustomPATBoundariesAndNonCompactJWT(t *testing.T) {
+	eng := NewEngine()
+	cfg := makeGuardrailConfig(t, config.GuardrailActionRedact, []string{"proxy_pat", "jwt"}, nil)
+
+	// 1-char custom key ID, >64-char custom key ID, and trailing-hyphen Base64URL secret.
+	shortIDPAT := "fpk_" + "a_" + strings.Repeat("b", 43)
+	longIDPAT := "fpk_" + strings.Repeat("z", 72) + "_" + strings.Repeat("c", 42) + "-"
+	// Whitespace-after-brace JWT header (`{ "alg":"HS256"}` -> eyAi...) + empty claims (`{}` -> e30).
+	spacedJWT := "eyAiYWxnIjoiSFMyNTYifQ.e30.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5-"
+	// Non-JSON dot-separated text starting with e... must NOT be falsely flagged as JWT.
+	nonJWT := "example123456.e30notjson.SflKxwRJSMeKKF2QT4fwpMeJf36POk6y"
+
+	body := map[string]any{
+		"model": "gpt-5",
+		"messages": []any{
+			map[string]any{
+				"role": "user",
+				"content": strings.Join([]string{
+					"short=" + shortIDPAT,
+					"long=" + longIDPAT,
+					"jwt=" + spacedJWT,
+					"benign=" + nonJWT,
+				}, "\n"),
+			},
+		},
+	}
+
+	res, mutated := eng.InspectRequest(cfg, body)
+	if !res.Triggered || !mutated {
+		t.Fatalf("expected proxy_pat and jwt to trigger and redact, got %+v mutated=%v", res, mutated)
+	}
+	content := body["messages"].([]any)[0].(map[string]any)["content"].(string)
+	for _, secret := range []string{shortIDPAT, longIDPAT, spacedJWT} {
+		if strings.Contains(content, secret) {
+			t.Fatalf("expected secret %q to be redacted, got:\n%s", secret, content)
+		}
+	}
+	if !strings.Contains(content, "benign="+nonJWT) {
+		t.Fatalf("expected non-JSON token to remain unredacted, got:\n%s", content)
+	}
+}
