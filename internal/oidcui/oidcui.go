@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -444,20 +445,14 @@ func (h *Handler) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 
 	cfg := h.cfgHolder.Get().OIDC
 	now := h.nowFn().UTC()
-	if maxPATs := cfg.EffectiveMaxPATsPerUser(); maxPATs > 0 {
-		if active := h.store.CountActiveByUser(sess.UserID, now); active >= maxPATs {
-			h.auditLogger.LogControl(slog.LevelWarn, "pat_issue_denied", sess.UserID, "", "max_pats_reached", fmt.Sprintf("active=%d max=%d", active, maxPATs))
-			http.Error(w, fmt.Sprintf("maximum number of active PATs (%d) reached; revoke an existing token first", maxPATs), http.StatusBadRequest)
-			return
-		}
-	}
+	maxPATs := cfg.EffectiveMaxPATsPerUser()
 
-	ttlDays, err := strconv.Atoi(strings.TrimSpace(r.FormValue("ttl_days")))
+	ttlDays, err := strconv.Atoi(strings.TrimSpace(r.PostFormValue("ttl_days")))
 	if err != nil || ttlDays < 1 || ttlDays > cfg.PATMaxTTLDays {
 		http.Error(w, fmt.Sprintf("ttl_days must be between 1 and %d", cfg.PATMaxTTLDays), http.StatusBadRequest)
 		return
 	}
-	label, err := validatePATLabel(r.FormValue("label"))
+	label, err := validatePATLabel(r.PostFormValue("label"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -466,7 +461,7 @@ func (h *Handler) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 	// Optional least-privilege model scoping (ASVS v5.0 V8.2):
 	// Users may narrow a PAT to a strict subset of default_allowed_models, never widen it.
 	allowedModels := slices.Clone(cfg.DefaultAllowedModels)
-	if requested := r.Form["models"]; len(requested) > 0 {
+	if requested := r.PostForm["models"]; len(requested) > 0 {
 		scoped := make([]string, 0, len(requested))
 		seen := make(map[string]struct{}, len(requested))
 		for _, m := range requested {
@@ -509,7 +504,13 @@ func (h *Handler) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 		MaxConcurrent: cfg.DefaultMaxConcurrentRequests,
 		AllowedModels: allowedModels,
 	}
-	if err := h.store.Create(rec); err != nil {
+	if err := h.store.CreateWithLimit(rec, maxPATs, now); err != nil {
+		if errors.Is(err, patstore.ErrPATLimitExceeded) {
+			active := h.store.CountActiveByUser(sess.UserID, now)
+			h.auditLogger.LogControl(slog.LevelWarn, "pat_issue_denied", sess.UserID, "", "max_pats_reached", fmt.Sprintf("active=%d max=%d", active, maxPATs))
+			http.Error(w, fmt.Sprintf("maximum number of active PATs (%d) reached; revoke an existing token first", maxPATs), http.StatusBadRequest)
+			return
+		}
 		h.auditLogger.LogControl(slog.LevelError, "pat_issued", sess.UserID, keyID, "failed", err.Error())
 		http.Error(w, "failed to persist PAT", http.StatusInternalServerError)
 		return
@@ -563,14 +564,18 @@ func (h *Handler) handleRevokeAllPATs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	count, err := h.store.RevokeAllByUser(sess.UserID, h.nowFn().UTC())
+	revokedIDs, err := h.store.RevokeAllByUserWithIDs(sess.UserID, h.nowFn().UTC())
 	if err != nil {
 		h.auditLogger.LogControl(slog.LevelError, "pat_revoked_all", sess.UserID, "", "failed", err.Error())
 		http.Error(w, "failed to revoke PATs", http.StatusInternalServerError)
 		return
 	}
 
-	h.auditLogger.LogControl(slog.LevelInfo, "pat_revoked_all", sess.UserID, "", "success", fmt.Sprintf("count=%d", count))
+	detail := fmt.Sprintf("count=%d", len(revokedIDs))
+	if len(revokedIDs) > 0 {
+		detail = fmt.Sprintf("count=%d key_ids=%s", len(revokedIDs), strings.Join(revokedIDs, ","))
+	}
+	h.auditLogger.LogControl(slog.LevelInfo, "pat_revoked_all", sess.UserID, "", "success", detail)
 	http.Redirect(w, r, "/ui/", http.StatusSeeOther)
 }
 
@@ -633,7 +638,7 @@ func (h *Handler) verifyOriginAndCSRF(w http.ResponseWriter, r *http.Request, se
 		}
 	}
 
-	// Enforce a strict 64KB cap on UI form bodies (ASVS v5.0 V2.1 / V4.1).
+	// Enforce a strict 64KB cap on UI form bodies regardless of Content-Type (ASVS v5.0 V2.1 / V4.1).
 	r.Body = http.MaxBytesReader(w, r.Body, maxFormBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		var maxErr *http.MaxBytesError
@@ -646,7 +651,20 @@ func (h *Handler) verifyOriginAndCSRF(w http.ResponseWriter, r *http.Request, se
 		http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
 		return false
 	}
-	got := r.FormValue("csrf_token")
+	if r.Body != nil {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				h.auditLogger.LogControl(slog.LevelWarn, "csrf_rejected", sess.UserID, "", "form_too_large", "")
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return false
+			}
+			h.auditLogger.LogControl(slog.LevelWarn, "csrf_rejected", sess.UserID, "", "form_parse_failed", "")
+			http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
+			return false
+		}
+	}
+	got := r.PostFormValue("csrf_token")
 	if len(got) == 0 || subtle.ConstantTimeCompare([]byte(got), []byte(sess.CSRFToken)) != 1 {
 		h.auditLogger.LogControl(slog.LevelWarn, "csrf_rejected", sess.UserID, "", "token_mismatch", "")
 		http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)

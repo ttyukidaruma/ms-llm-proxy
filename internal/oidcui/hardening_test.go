@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,8 +275,8 @@ func TestOIDCMaxPATsPerUserAndBulkRevokeAll(t *testing.T) {
 	if recRevAll.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303 on revoke-all, got %d", recRevAll.Code)
 	}
-	if !strings.Contains(logBuf.String(), `"action":"pat_revoked_all"`) || !strings.Contains(logBuf.String(), `"detail":"count=2"`) {
-		t.Fatalf("expected pat_revoked_all count=2 audit log, got:\n%s", logBuf.String())
+	if !strings.Contains(logBuf.String(), `"action":"pat_revoked_all"`) || !strings.Contains(logBuf.String(), `count=2 key_ids=`) {
+		t.Fatalf("expected pat_revoked_all count=2 with key_ids audit log, got:\n%s", logBuf.String())
 	}
 	if got := store.CountActiveByUser("alice", h.nowFn().UTC()); got != 0 {
 		t.Fatalf("expected 0 active PATs for alice, got %d", got)
@@ -286,5 +288,72 @@ func TestOIDCMaxPATsPerUserAndBulkRevokeAll(t *testing.T) {
 	// Alice can now issue a new PAT again
 	if rec := issuePAT(aliceCookie, "csrf-alice", "pat-after-revoke"); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 after revoke-all, got %d", rec.Code)
+	}
+}
+
+func TestOIDCFormBodySizeLimitMultipartBypassBlocked(t *testing.T) {
+	h, _, logBuf := newTestHardeningHandler(t, 20, 60)
+	cookie := makeTestSessionCookie(t, h, "alice", "csrf-123")
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	body := strings.Repeat("x", maxFormBodyBytes+1024)
+	req := httptest.NewRequest(http.MethodPost, "/auth/logout?csrf_token=csrf-123", strings.NewReader(body))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized multipart body, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logBuf.String(), `"result":"form_too_large"`) {
+		t.Fatalf("expected form_too_large audit log, got:\n%s", logBuf.String())
+	}
+}
+
+func TestOIDCMaxPATsPerUserAtomicUnderConcurrency(t *testing.T) {
+	h, store, _ := newTestHardeningHandler(t, 2, 60)
+	cookie := makeTestSessionCookie(t, h, "alice", "csrf-alice")
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	var wg sync.WaitGroup
+	var succeeded atomic.Int32
+	var rejected atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			form := url.Values{
+				"csrf_token": {"csrf-alice"},
+				"ttl_days":   {"30"},
+				"label":      {fmt.Sprintf("concurrent-%d", idx)},
+			}.Encode()
+			req := httptest.NewRequest(http.MethodPost, "/ui/pats", strings.NewReader(form))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusOK:
+				succeeded.Add(1)
+			case http.StatusBadRequest:
+				rejected.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if got := succeeded.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 concurrent PAT creations to succeed, got %d", got)
+	}
+	if got := rejected.Load(); got != 6 {
+		t.Fatalf("expected 6 concurrent PAT creations to be rejected, got %d", got)
+	}
+	if got := store.CountActiveByUser("alice", h.nowFn().UTC()); got != 2 {
+		t.Fatalf("expected store active count = 2, got %d", got)
 	}
 }
