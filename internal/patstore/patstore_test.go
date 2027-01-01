@@ -76,3 +76,52 @@ func TestStoreLifecycleAndPersistence(t *testing.T) {
 		t.Fatalf("expected revoked record after reopen, got %+v", got3)
 	}
 }
+
+func TestStoreRevokeAllByUserAndCountActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pats.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	sha := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	for _, rec := range []Record{
+		{KeyID: "k_a1", UserID: "alice", APIKeySHA256: sha, CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+		{KeyID: "k_a2", UserID: "alice", APIKeySHA256: sha, CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+		{KeyID: "k_a_exp", UserID: "alice", APIKeySHA256: sha, CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Hour)},
+		{KeyID: "k_b1", UserID: "bob", APIKeySHA256: sha, CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+	} {
+		if err := s.Create(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := s.CountActiveByUser("alice", now); got != 2 {
+		t.Fatalf("expected 2 active PATs for alice, got %d", got)
+	}
+
+	revokedCount, err := s.RevokeAllByUser("alice", now)
+	if err != nil {
+		t.Fatalf("RevokeAllByUser: %v", err)
+	}
+	if revokedCount != 2 {
+		t.Fatalf("expected 2 revoked PATs for alice, got %d", revokedCount)
+	}
+	if got := s.CountActiveByUser("alice", now); got != 0 {
+		t.Fatalf("expected 0 active PATs for alice after revoke-all, got %d", got)
+	}
+	if got := s.CountActiveByUser("bob", now); got != 1 {
+		t.Fatalf("expected bob's PAT untouched, got %d active", got)
+	}
+
+	// Re-open to verify persistence.
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s2.CountActiveByUser("alice", now); got != 0 {
+		t.Fatalf("expected 0 active PATs for alice after reopen, got %d", got)
+	}
+}
