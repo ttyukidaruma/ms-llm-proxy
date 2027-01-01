@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -28,6 +29,13 @@ import (
 	"ms-llm-proxy/internal/proxy"
 	"ms-llm-proxy/internal/ratelimit"
 	"ms-llm-proxy/internal/tlsutil"
+)
+
+// Build metadata injected via -ldflags at build time.
+var (
+	Version   = "dev"
+	Commit    = "none"
+	BuildDate = "unknown"
 )
 
 func main() {
@@ -50,6 +58,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runKeygen(args[1:], stdout, stderr)
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
+	case "pat":
+		return runPAT(args[1:], stdout, stderr)
+	case "budget":
+		return runBudget(args[1:], stdout, stderr)
+	case "healthcheck":
+		return runHealthcheck(args[1:], stdout, stderr)
+	case "version":
+		return runVersion(stdout)
 	case "audit-verify":
 		return runAuditVerify(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
@@ -64,9 +80,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  foundry-proxy serve --config <config.json>")
-	fmt.Fprintln(w, "  foundry-proxy validate --config <config.json> [--check-secrets]")
+	fmt.Fprintln(w, "  foundry-proxy validate --config <config.json> [--check-secrets] [--check-runtime]")
 	fmt.Fprintln(w, "  foundry-proxy keygen --user <user_id> --days <valid_days>")
+	fmt.Fprintln(w, "  foundry-proxy pat <list|revoke|revoke-user|prune> --store <pats.json> [flags]")
+	fmt.Fprintln(w, "  foundry-proxy budget <list|reset> --store <budget.json> [flags]")
 	fmt.Fprintln(w, "  foundry-proxy audit-verify --log <layer1.jsonl|-> [--spool-dir <dir>] [--check-orphans] [--verify-chain] [--allow-chain-restart] [--chain-hmac-key-env <ENV>[,<ENV>...]] [--json]")
+	fmt.Fprintln(w, "  foundry-proxy healthcheck [--url <https://127.0.0.1:8443/readyz>] [--ca-file <ca.pem>] [--server-name <host>] [--client-cert <cert.pem> --client-key <key.pem>] [--timeout 5s]")
+	fmt.Fprintln(w, "  foundry-proxy version")
 }
 
 type envListFlag []string
@@ -187,6 +207,7 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "config.json", "Path to JSON configuration file")
 	checkSecrets := fs.Bool("check-secrets", false, "Also verify that configured runtime secrets (e.g. Foundry API key, OIDC secrets, audit HMAC key) are loadable and valid")
+	checkRuntime := fs.Bool("check-runtime", false, "Also verify TLS cert/key files, CA bundles, and required runtime secrets")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -194,7 +215,11 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if *checkSecrets {
+	if *checkRuntime {
+		if err := verifyRuntimeReadiness(cfg); err != nil {
+			return fmt.Errorf("runtime check failed: %w", err)
+		}
+	} else if *checkSecrets {
 		if err := validateRuntimeSecrets(cfg); err != nil {
 			return err
 		}
@@ -314,6 +339,7 @@ func runServe(args []string, stdout io.Writer) error {
 			_ = auditLogger.Shutdown(context.Background())
 			return fmt.Errorf("open patstore: %w", err)
 		}
+		attachPATStoreAuditHook(store, auditLogger)
 	}
 
 	foundryAuth, err := foundry.NewAuthProvider(cfg.Foundry.Auth)
@@ -447,10 +473,10 @@ func runServe(args []string, stdout io.Writer) error {
 	}
 
 	auditLogger.LogControl(slog.LevelInfo, "server_start", "system", "", "success",
-		fmt.Sprintf("listen_addr=%s tls=%v failure_mode=%s metrics=%v guardrails=%v",
-			cfg.Server.ListenAddr, cfg.Server.TLS.Enabled, cfg.Audit.FailureMode, cfg.Metrics.Enabled, cfg.Guardrails.Enabled))
+		fmt.Sprintf("version=%s listen_addr=%s tls=%v failure_mode=%s metrics=%v guardrails=%v",
+			Version, cfg.Server.ListenAddr, cfg.Server.TLS.Enabled, cfg.Audit.FailureMode, cfg.Metrics.Enabled, cfg.Guardrails.Enabled))
 
-	// Watch SIGHUP for zero-downtime config and TLS certificate reload.
+	// Watch SIGHUP for zero-downtime config, PAT store, budget store, and TLS certificate reload.
 	sighupCh := make(chan os.Signal, 1)
 	signal.Notify(sighupCh, syscall.SIGHUP)
 	stopReload := make(chan struct{})
@@ -458,7 +484,7 @@ func runServe(args []string, stdout io.Writer) error {
 		for {
 			select {
 			case <-sighupCh:
-				reloadAll(*configPath, cfgHolder, certReloader, foundryAuth, auditLogger)
+				reloadAll(*configPath, cfgHolder, store, budgetTracker, certReloader, foundryAuth, auditLogger)
 			case <-stopReload:
 				return
 			}
@@ -509,10 +535,37 @@ func runServe(args []string, stdout io.Writer) error {
 	return serveErr
 }
 
-func reloadAll(configPath string, holder *config.Holder, certReloader *tlsutil.CertReloader, foundryAuth foundry.AuthProvider, auditLogger *audit.Logger) {
+func attachPATStoreAuditHook(store *patstore.Store, auditLogger *audit.Logger) {
+	if store == nil || auditLogger == nil {
+		return
+	}
+	store.SetExternalRevokeHook(func(rec patstore.Record) {
+		auditLogger.LogControl(slog.LevelInfo, "pat_revoked", "admin_cli", rec.KeyID, "success",
+			fmt.Sprintf("source=patstore_reload user_id=%s", rec.UserID))
+	})
+}
+
+func cleanOptionalPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+
+func reloadAll(
+	configPath string,
+	holder *config.Holder,
+	store *patstore.Store,
+	budgetTracker *budget.Tracker,
+	certReloader *tlsutil.CertReloader,
+	foundryAuth foundry.AuthProvider,
+	auditLogger *audit.Logger,
+) {
 	newCfg, err := config.Load(configPath)
 	if err != nil {
 		auditLogger.LogControl(slog.LevelError, "config_reload", "system", "", "failed", err.Error())
+		newCfg = nil
 		// Even when config.Load fails, still attempt to refresh credentials for the currently active config.
 		if activeCfg := holder.Get(); activeCfg != nil && activeCfg.Foundry.Auth.Mode == config.FoundryAuthModeAPIKey {
 			if keyReloader, ok := foundryAuth.(foundry.KeyReloader); ok {
@@ -582,6 +635,30 @@ func reloadAll(configPath string, holder *config.Holder, certReloader *tlsutil.C
 			if reloadedKeys {
 				auditLogger.LogControl(slog.LevelInfo, "foundry_auth_reload", "system", "", "success", fmt.Sprintf("keys=%d", keyCount))
 			}
+		}
+	}
+
+	curPATPath := cleanOptionalPath(store.Path())
+	if newCfg != nil && cleanOptionalPath(newCfg.OIDC.PATStorePath) != curPATPath {
+		auditLogger.LogControl(slog.LevelError, "patstore_reload", "system", "", "failed",
+			fmt.Sprintf("oidc.pat_store_path changed from %q to %q (restart required)", curPATPath, cleanOptionalPath(newCfg.OIDC.PATStorePath)))
+	} else if store != nil {
+		if err := store.Reload(); err != nil {
+			auditLogger.LogControl(slog.LevelError, "patstore_reload", "system", "", "failed", err.Error())
+		} else {
+			auditLogger.LogControl(slog.LevelInfo, "patstore_reload", "system", "", "success", "")
+		}
+	}
+
+	curBudgetPath := cleanOptionalPath(budgetTracker.Path())
+	if newCfg != nil && cleanOptionalPath(newCfg.Budget.StorePath) != curBudgetPath {
+		auditLogger.LogControl(slog.LevelError, "budget_reload", "system", "", "failed",
+			fmt.Sprintf("budget.store_path changed from %q to %q (restart required)", curBudgetPath, cleanOptionalPath(newCfg.Budget.StorePath)))
+	} else if budgetTracker != nil && curBudgetPath != "" {
+		if err := budgetTracker.Reload(); err != nil {
+			auditLogger.LogControl(slog.LevelError, "budget_reload", "system", "", "failed", err.Error())
+		} else {
+			auditLogger.LogControl(slog.LevelInfo, "budget_reload", "system", "", "success", "")
 		}
 	}
 
